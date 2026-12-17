@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   ClipboardCheck,
@@ -21,18 +21,26 @@ import {
   DEMO_SCHOOL_PROFILE,
   generateDemoEvalBundle,
 } from './services/demo/sampleEvalData';
+import { parseKeywordList } from './services/parsers/piiRedactor';
+import { rebuildRowsWithMappings } from './services/parsers/surveyCsvMapper';
 import {
   loadLatestReport,
+  loadPreviousYearBaseline,
   loadStoredApiKey,
+  loadStoredModelId,
   savePreviousYearBaseline,
   saveStoredApiKey,
+  saveStoredModelId,
 } from './services/storage/evalSessionDb';
-import type {
-  DepartmentReflectionDoc,
-  EvalDomain,
-  ParsedSurveyDataset,
-  RespondentGroup,
-  SchoolProfile,
+import {
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
+  type DepartmentReflectionDoc,
+  type EvalDomain,
+  type ParsedSurveyDataset,
+  type RespondentGroup,
+  type SchoolProfile,
+  type SurveyColumnMapping,
 } from './types/evalBridge';
 
 type WorkspaceStep = 'IMPORT' | 'DASHBOARD';
@@ -56,36 +64,59 @@ export default function App() {
   const [apiKeyDialogOpen, setApiKeyDialogOpen] = useState(false);
 
   const [apiKey, setApiKey] = useState<string>(() => loadStoredApiKey());
+  const [modelId, setModelId] = useState<string>(() => loadStoredModelId());
   const [schoolProfile, setSchoolProfile] = useState<SchoolProfile>(DEMO_SCHOOL_PROFILE);
+  const [activeDomains, setActiveDomains] = useState<string[]>([...DEFAULT_EVAL_DOMAINS]);
   const [datasets, setDatasets] = useState<Partial<Record<RespondentGroup, ParsedSurveyDataset | null>>>({});
   const [departmentDocs, setDepartmentDocs] = useState<DepartmentReflectionDoc[]>([]);
   const [previousYearBaseline, setPreviousYearBaseline] = useState<Partial<Record<EvalDomain, number>>>({});
   const [staffRosterText, setStaffRosterText] = useState('');
+  const [customBlocklistText, setCustomBlocklistText] = useState('');
+  const [allowlistText, setAllowlistText] = useState('');
   const [loadingDemo, setLoadingDemo] = useState(false);
 
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const staffNames = staffRosterText
-    .split(/[,\n]/)
-    .map((s) => s.trim())
-    .filter((s) => s.length >= 2);
+  const redactOptions = useMemo(
+    () => ({
+      staffNames: parseKeywordList(staffRosterText),
+      customBlocklist: parseKeywordList(customBlocklistText),
+      allowlist: parseKeywordList(allowlistText),
+    }),
+    [staffRosterText, customBlocklistText, allowlistText],
+  );
 
-  const { quantSummary, openEndedItems, piiAuditSummary } = useSurveyStats(
+  const {
+    quantSummary,
+    openEndedItems,
+    piiAuditSummary,
+    redactedDepartmentDocs,
+  } = useSurveyStats(
     datasets,
-    staffNames,
+    redactOptions,
     previousYearBaseline,
+    activeDomains,
+    departmentDocs,
   );
 
   const {
     report,
     setReport,
+    savedReports,
     progress,
     isRunning,
     runLiveGeminiPipeline,
     runDemoPreview,
     cancelPipeline,
+    updateExecutiveSummary,
+    updateBlindSpots,
+    updateSwotAnalysis,
+    updateOpenEndedClassifications,
     updateActionPlan,
     updateWorkshopPrompts,
+    selectSavedReport,
+    removeSavedReport,
+    importReportJson,
   } = useEvalPipeline(null);
 
   // Restore last saved report on startup if present
@@ -95,38 +126,74 @@ export default function App() {
       if (saved) {
         setReport(saved);
         setSchoolProfile(saved.schoolProfile);
+        if (saved.activeDomains && saved.activeDomains.length > 0) {
+          setActiveDomains(normalizeDomainList(saved.activeDomains));
+        }
       }
     })();
   }, [setReport]);
 
-  const handleSaveApiKey = (nextKey: string, deepAnalysis: boolean) => {
+  // Auto-load saved previous-year baseline whenever schoolName changes
+  useEffect(() => {
+    let active = true;
+    const key = schoolProfile.schoolName.trim();
+    if (!key) return;
+    void (async () => {
+      const stored = await loadPreviousYearBaseline(key);
+      if (active && Object.keys(stored).length > 0) {
+        setPreviousYearBaseline((prev) => (Object.keys(prev).length === 0 ? stored : prev));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [schoolProfile.schoolName]);
+
+  const handleSaveApiKey = (nextKey: string, nextModel: string, deepAnalysis: boolean) => {
     setApiKey(nextKey);
+    setModelId(nextModel);
     saveStoredApiKey(nextKey);
-    setSchoolProfile((prev) => ({ ...prev, deepAnalysis }));
+    saveStoredModelId(nextModel);
+    setSchoolProfile((prev) => ({ ...prev, deepAnalysis, modelId: nextModel }));
   };
 
   const handleUploadDataset = (group: RespondentGroup, ds: ParsedSurveyDataset | null) => {
     setDatasets((prev) => ({ ...prev, [group]: ds }));
   };
 
-  const handleUpdateColumnDomain = (
+  const handleUpdateColumnMapping = (
     group: RespondentGroup,
     columnName: string,
-    domain: EvalDomain,
+    patch: Partial<Pick<SurveyColumnMapping, 'kind' | 'domain' | 'reverseScored' | 'scaleMax'>>,
   ) => {
     setDatasets((prev) => {
       const target = prev[group];
       if (!target) return prev;
+      const updatedColumns = target.columns.map((c) =>
+        c.columnName === columnName ? { ...c, ...patch } : c,
+      );
+      const rebuilt = rebuildRowsWithMappings(target, updatedColumns);
       return {
         ...prev,
-        [group]: {
-          ...target,
-          columns: target.columns.map((c) =>
-            c.columnName === columnName ? { ...c, domain } : c,
-          ),
-        },
+        [group]: rebuilt,
       };
     });
+  };
+
+  const handleTogglePdfMultimodal = (id: string, allow: boolean) => {
+    setDepartmentDocs((prev) =>
+      prev.map((d) =>
+        d.id === id
+          ? {
+              ...d,
+              allowMultimodalUpload: allow,
+              redactedText: allow
+                ? `[스캔 PDF 멀티모달 전송 동의 완료: ${d.fileName}]`
+                : `[스캔 PDF 미전송 보류: ${d.fileName}]`,
+            }
+          : d,
+      ),
+    );
   };
 
   const handleChangeBaseline = (domain: EvalDomain, value: number | undefined) => {
@@ -146,7 +213,12 @@ export default function App() {
     setLoadingDemo(true);
     try {
       const bundle = await generateDemoEvalBundle();
-      setSchoolProfile((prev) => ({ ...bundle.schoolProfile, deepAnalysis: prev.deepAnalysis }));
+      setSchoolProfile((prev) => ({
+        ...bundle.schoolProfile,
+        deepAnalysis: prev.deepAnalysis,
+        modelId,
+      }));
+      setActiveDomains([...DEFAULT_EVAL_DOMAINS]);
       setPreviousYearBaseline(bundle.previousYearBaseline);
       setStaffRosterText(bundle.staffNames.join(', '));
       setDatasets(bundle.datasets);
@@ -159,10 +231,12 @@ export default function App() {
   const handleRunLiveAnalysis = async (resetCheckpoint: boolean) => {
     const result = await runLiveGeminiPipeline({
       apiKey,
-      schoolProfile,
+      modelId,
+      schoolProfile: { ...schoolProfile, customDomains: activeDomains, modelId },
+      activeDomains,
       quantSummary,
       openEndedItems,
-      departmentDocs,
+      departmentDocs: redactedDepartmentDocs,
       previousYearBaseline,
       resetCheckpoint,
     });
@@ -174,11 +248,34 @@ export default function App() {
 
   const handleRunDemoPreview = async () => {
     await runDemoPreview({
-      schoolProfile,
+      schoolProfile: { ...schoolProfile, customDomains: activeDomains, modelId },
+      activeDomains,
       quantSummary,
       openEndedItems,
-      departmentDocs,
+      departmentDocs: redactedDepartmentDocs,
     });
+    setStep('DASHBOARD');
+    setActiveTab('QUANT');
+  };
+
+  const handleOpenSavedReport = async (id: string) => {
+    const loaded = await selectSavedReport(id);
+    if (loaded) {
+      setSchoolProfile(loaded.schoolProfile);
+      if (loaded.activeDomains) {
+        setActiveDomains(normalizeDomainList(loaded.activeDomains));
+      }
+      setStep('DASHBOARD');
+      setActiveTab('QUANT');
+    }
+  };
+
+  const handleImportProjectJson = async (jsonText: string) => {
+    const imported = await importReportJson(jsonText);
+    setSchoolProfile(imported.schoolProfile);
+    if (imported.activeDomains) {
+      setActiveDomains(normalizeDomainList(imported.activeDomains));
+    }
     setStep('DASHBOARD');
     setActiveTab('QUANT');
   };
@@ -224,7 +321,7 @@ export default function App() {
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 truncate">
-                {schoolProfile.schoolName} · {schoolProfile.academicYear} 교육과정 평가 → {schoolProfile.nextAcademicYear} 개선안
+                {schoolProfile.schoolName} ({schoolProfile.schoolLevel}) · {schoolProfile.academicYear} 평가 → {schoolProfile.nextAcademicYear} 개선안
               </p>
             </div>
           </div>
@@ -314,22 +411,31 @@ export default function App() {
           <DataImportStep
             schoolProfile={schoolProfile}
             onChangeSchoolProfile={setSchoolProfile}
+            activeDomains={activeDomains}
+            onChangeActiveDomains={(next) => setActiveDomains(normalizeDomainList(next))}
             datasets={datasets}
             onUploadDataset={handleUploadDataset}
-            onUpdateColumnDomain={handleUpdateColumnDomain}
-            departmentDocs={departmentDocs}
+            onUpdateColumnMapping={handleUpdateColumnMapping}
+            departmentDocs={redactedDepartmentDocs}
             onAddDepartmentDoc={(doc) => setDepartmentDocs((prev) => [...prev, doc])}
             onRemoveDepartmentDoc={(id) =>
               setDepartmentDocs((prev) => prev.filter((d) => d.id !== id))
             }
+            onTogglePdfMultimodal={handleTogglePdfMultimodal}
             previousYearBaseline={previousYearBaseline}
             onChangeBaseline={handleChangeBaseline}
             staffRosterText={staffRosterText}
             onChangeStaffRosterText={setStaffRosterText}
+            customBlocklistText={customBlocklistText}
+            onChangeCustomBlocklistText={setCustomBlocklistText}
+            allowlistText={allowlistText}
+            onChangeAllowlistText={setAllowlistText}
+            redactOptions={redactOptions}
             quantSummary={quantSummary}
             openEndedCount={openEndedItems.length}
             piiAuditSummary={piiAuditSummary}
             apiKey={apiKey}
+            modelId={modelId}
             onOpenApiKeyDialog={() => setApiKeyDialogOpen(true)}
             onLoadDemoData={handleLoadDemoData}
             loadingDemo={loadingDemo}
@@ -338,6 +444,10 @@ export default function App() {
             onRunLiveAnalysis={handleRunLiveAnalysis}
             onRunDemoPreview={handleRunDemoPreview}
             onCancelAnalysis={cancelPipeline}
+            savedReports={savedReports}
+            onOpenSavedReport={handleOpenSavedReport}
+            onDeleteSavedReport={removeSavedReport}
+            onImportProjectJson={handleImportProjectJson}
           />
         ) : (
           <div className="space-y-6">
@@ -353,7 +463,7 @@ export default function App() {
                     }`}
                   >
                     {report.sourceMode === 'GEMINI_LIVE'
-                      ? 'Gemini 3.5 Flash-Lite 3단계 실분석'
+                      ? `${report.schoolProfile.modelId || 'Gemini'} 3단계 실분석`
                       : '로컬 데모 분석 미리보기'}
                   </span>
                   <span className="text-slate-600">
@@ -365,7 +475,7 @@ export default function App() {
                   onClick={() => setStep('IMPORT')}
                   className="text-[#1B365D] font-semibold hover:underline cursor-pointer"
                 >
-                  데이터 수정 / 재분석
+                  데이터 수정 / 아카이브 전환
                 </button>
               </div>
 
@@ -411,8 +521,20 @@ export default function App() {
               className="focus:outline-none"
             >
               {activeTab === 'QUANT' && <ThreePartyChartTab report={report} />}
-              {activeTab === 'BLINDSPOT' && <BlindSpotInsightTab report={report} />}
-              {activeTab === 'OPEN_ENDED' && <OpenEndedExplorerTab report={report} />}
+              {activeTab === 'BLINDSPOT' && (
+                <BlindSpotInsightTab
+                  report={report}
+                  onUpdateExecutiveSummary={updateExecutiveSummary}
+                  onUpdateBlindSpots={updateBlindSpots}
+                  onUpdateSwotAnalysis={updateSwotAnalysis}
+                />
+              )}
+              {activeTab === 'OPEN_ENDED' && (
+                <OpenEndedExplorerTab
+                  report={report}
+                  onUpdateClassifications={updateOpenEndedClassifications}
+                />
+              )}
               {activeTab === 'ACTION_PLAN' && (
                 <NextYearPlanTab
                   report={report}
@@ -426,12 +548,13 @@ export default function App() {
       </main>
 
       <footer className="border-t border-slate-200/80 bg-white/60 py-4 px-6 text-center text-[11px] text-slate-500 no-print">
-        EvalBridge · Zero-PII 클라이언트 비식별 · Gemini 3.5 Flash-Lite (1M Context + Code Execution) · KS X 6101 양방향 HWPX 엔진
+        EvalBridge v1.5 · Zero-PII 클라이언트 비식별(CSV·XLSX·HWPX·PDF) · 학교급 맞춤 영역 · KS X 6101 양방향 HWPX 차트·공문서 엔진
       </footer>
 
       <ApiKeyDialog
         open={apiKeyDialogOpen}
         apiKey={apiKey}
+        modelId={modelId}
         deepAnalysis={schoolProfile.deepAnalysis}
         onSave={handleSaveApiKey}
         onClose={() => setApiKeyDialogOpen(false)}

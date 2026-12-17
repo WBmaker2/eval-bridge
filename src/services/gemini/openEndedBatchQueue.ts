@@ -1,13 +1,14 @@
 import type { GoogleGenAI } from '@google/genai';
-import { openEndedBatchJsonSchema, openEndedBatchZodSchema } from '../../schemas/evalSchemas';
+import { buildOpenEndedBatchSchemas } from '../../schemas/evalSchemas';
 import {
-  EVAL_DOMAINS,
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
   type OpenEndedClassification,
   type OpenEndedItem,
   type RespondentGroup,
 } from '../../types/evalBridge';
 import { loadBatchCheckpoint, saveBatchCheckpoint } from '../storage/evalSessionDb';
-import { runStructuredInteraction } from './geminiClient';
+import { AbortPipelineError, GEMINI_MODEL, runStructuredInteraction } from './geminiClient';
 
 export interface BatchQueueProgress {
   completedBatches: number;
@@ -19,8 +20,10 @@ export interface BatchQueueProgress {
 
 export interface RunOpenEndedQueueParams {
   client: GoogleGenAI;
+  model?: string;
   items: OpenEndedItem[];
   sessionKey: string;
+  activeDomains?: string[];
   batchSize?: number; // 50~80 recommended, default 60
   onProgress?: (progress: BatchQueueProgress) => void;
   signal?: AbortSignal;
@@ -31,13 +34,39 @@ interface BatchChunk {
   items: OpenEndedItem[];
 }
 
-function buildStage1Prompt(group: RespondentGroup, batch: OpenEndedItem[]): string {
+function getTopCarryOverKeywords(
+  completedMap: Record<string, OpenEndedClassification>,
+  limit = 25,
+): string[] {
+  const counts = new Map<string, number>();
+  for (const item of Object.values(completedMap)) {
+    const kw = item.subKeyword?.trim();
+    if (!kw || kw === '기타 의견') continue;
+    counts.set(kw, (counts.get(kw) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([kw]) => kw);
+}
+
+function buildStage1Prompt(
+  group: RespondentGroup,
+  batch: OpenEndedItem[],
+  domains: string[],
+  existingKeywords: string[],
+): string {
+  const vocabHint =
+    existingKeywords.length > 0
+      ? `\n기존 배치에서 추출된 핵심 쟁점 키워드(동일한 의미라면 아래 표현을 우선 재사용하여 표기를 통일하세요):\n- ${existingKeywords.join(', ')}\n`
+      : '';
+
   return `응답 주체: ${group} ("STUDENT"=학생 | "PARENT"=학부모 | "TEACHER"=교직원)
 아래 ${batch.length}건의 학교 교육과정 평가 자유 서술 응답(개인정보 마스킹 완료)을 분석해 JSON으로 분류해줘.
 모든 응답 ID를 빠짐없이 반환해야 한다.
 
 분류 기준:
-- topic: 다음 7개 중 정확히 1개 선택 — ${EVAL_DOMAINS.map((d) => `"${d}"`).join(' | ')}
+- topic: 다음 ${domains.length}개 중 정확히 1개 선택 — ${domains.map((d) => `"${d}"`).join(' | ')}
 - sentiment:
   - "POSITIVE": 칭찬, 만족, 감사, 긍정 평가
   - "SUGGESTION": 구체적인 개선 제안, 희망 사항, 요청
@@ -45,7 +74,7 @@ function buildStage1Prompt(group: RespondentGroup, batch: OpenEndedItem[]): stri
   - "NEUTRAL": 단순 사실 진술, 의견 없음, 모호한 응답
 - subKeyword: 2~4단어 핵심 쟁점 (예: "수행평가 일정 집중", "화장실 청결 개선", "알림장 소통 강화")
 - isRepresentativeQuote: 학교 보고서에 익명 인용할 가치가 있는 구체적·건설적 의견 여부 (boolean)
-
+${vocabHint}
 응답 목록:
 ${batch.map((r) => `[${r.id}] ${r.redactedText}`).join('\n')}`;
 }
@@ -68,16 +97,28 @@ export function createBatchesByGroup(items: OpenEndedItem[], batchSize = 60): Ba
 
 /**
  * Processes hundreds of redacted open-ended survey responses in 60-item batches
- * with max concurrency 2, automatic sequential fallback on 429, and IndexedDB checkpointing.
+ * with max concurrency 2, automatic sequential fallback on 429, Vocabulary Carry-over,
+ * AbortSignal propagation, and IndexedDB checkpointing.
  */
 export async function runOpenEndedBatchQueue(
   params: RunOpenEndedQueueParams,
 ): Promise<OpenEndedClassification[]> {
-  const { client, items, sessionKey, batchSize = 60, onProgress, signal } = params;
+  const {
+    client,
+    model = GEMINI_MODEL,
+    items,
+    sessionKey,
+    activeDomains,
+    batchSize = 60,
+    onProgress,
+    signal,
+  } = params;
 
   if (items.length === 0) return [];
 
-  // Load any previously completed classifications from IndexedDB checkpoint
+  const domains = normalizeDomainList(activeDomains ?? [...DEFAULT_EVAL_DOMAINS]);
+  const { jsonSchema, zodSchema } = buildOpenEndedBatchSchemas(domains);
+
   const completedMap = await loadBatchCheckpoint(sessionKey);
   const pendingItems = items.filter((item) => !completedMap[item.id]);
 
@@ -86,13 +127,17 @@ export async function runOpenEndedBatchQueue(
   let completedBatches = 0;
   let fallbackSequential = false;
 
+  const itemIdSet = new Set(items.map((item) => item.id));
+
   const emitProgress = () => {
+    let processed = 0;
+    for (const id of Object.keys(completedMap)) {
+      if (itemIdSet.has(id)) processed += 1;
+    }
     onProgress?.({
       completedBatches,
       totalBatches,
-      processedResponses: Object.keys(completedMap).filter((id) =>
-        items.some((item) => item.id === id),
-      ).length,
+      processedResponses: processed,
       totalResponses: items.length,
       fallbackSequential,
     });
@@ -102,17 +147,21 @@ export async function runOpenEndedBatchQueue(
 
   const processBatch = async (chunk: BatchChunk) => {
     if (signal?.aborted) {
-      throw new Error('사용자에 의해 분석이 중단되었습니다.');
+      throw new AbortPipelineError();
     }
+
+    const carryOverKeywords = getTopCarryOverKeywords(completedMap, 25);
 
     const result = await runStructuredInteraction({
       client,
-      input: buildStage1Prompt(chunk.group, chunk.items),
+      model,
+      input: buildStage1Prompt(chunk.group, chunk.items, domains, carryOverKeywords),
       systemInstruction:
         '당신은 대한민국 학교 교육과정 평가 데이터 분석 전문가입니다. 모든 응답을 누락 없이 정확하게 분류하고 지정된 JSON 스키마만 출력하세요.',
-      jsonSchema: openEndedBatchJsonSchema,
-      zodSchema: openEndedBatchZodSchema,
+      jsonSchema,
+      zodSchema,
       thinkingLevel: 'minimal',
+      signal,
       onRateLimit: () => {
         fallbackSequential = true;
         emitProgress();
@@ -137,7 +186,6 @@ export async function runOpenEndedBatchQueue(
       };
     }
 
-    // Safety fallback for any ID omitted by the LLM
     for (const src of chunk.items) {
       if (!returnedIds.has(src.id)) {
         completedMap[src.id] = {
@@ -160,10 +208,13 @@ export async function runOpenEndedBatchQueue(
   let cursor = 0;
   while (cursor < allBatches.length) {
     if (signal?.aborted) {
-      throw new Error('사용자에 의해 분석이 중단되었습니다.');
+      throw new AbortPipelineError();
     }
 
-    const concurrency = fallbackSequential ? 1 : 2;
+    // Run the very first batch alone if no carry-over vocabulary exists yet,
+    // so subsequent parallel batches share a consistent subKeyword vocabulary!
+    const concurrency =
+      fallbackSequential || (cursor === 0 && Object.keys(completedMap).length === 0) ? 1 : 2;
     const slice = allBatches.slice(cursor, cursor + concurrency);
     cursor += slice.length;
 

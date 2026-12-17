@@ -1,6 +1,7 @@
 import Papa from 'papaparse';
 import {
-  EVAL_DOMAINS,
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
   RESPONDENT_GROUP_LABELS,
   SENTIMENT_LABELS,
   type EvalDomain,
@@ -17,9 +18,19 @@ import { round2 } from './likertStats';
  */
 export function aggregateTopicClusters(
   classifications: OpenEndedClassification[],
+  activeDomains?: string[],
 ): TopicCluster[] {
+  const orderedDomains = normalizeDomainList(activeDomains ?? [...DEFAULT_EVAL_DOMAINS]);
+  for (const item of classifications) {
+    if (item.topic && !orderedDomains.includes(item.topic)) {
+      const etcIdx = orderedDomains.indexOf('기타');
+      if (etcIdx >= 0) orderedDomains.splice(etcIdx, 0, item.topic);
+      else orderedDomains.push(item.topic);
+    }
+  }
+
   const byTopic = new Map<EvalDomain, OpenEndedClassification[]>();
-  for (const domain of EVAL_DOMAINS) {
+  for (const domain of orderedDomains) {
     byTopic.set(domain, []);
   }
 
@@ -30,7 +41,7 @@ export function aggregateTopicClusters(
 
   const clusters: TopicCluster[] = [];
 
-  for (const topic of EVAL_DOMAINS) {
+  for (const topic of orderedDomains) {
     const list = byTopic.get(topic) ?? [];
     if (list.length === 0) continue;
 
@@ -71,7 +82,6 @@ export function aggregateTopicClusters(
       .sort((a, b) => b.count - a.count)
       .slice(0, 6);
 
-    // Prioritize representative quotes, ensuring mix of concerns/suggestions and stakeholder groups
     const repQuotes = list.filter((x) => x.isRepresentativeQuote);
     const quotePool = repQuotes.length >= 3 ? repQuotes : list;
     const sortedQuotes = [...quotePool].sort((a, b) => {
@@ -82,7 +92,15 @@ export function aggregateTopicClusters(
       return b.redactedText.length - a.redactedText.length;
     });
 
-    const sampleQuotes = sortedQuotes.slice(0, 6).map((q) => ({
+    const seenTexts = new Set<string>();
+    const uniqueSortedQuotes = sortedQuotes.filter((q) => {
+      const key = q.redactedText.replace(/\s+/g, ' ').trim();
+      if (seenTexts.has(key)) return false;
+      seenTexts.add(key);
+      return true;
+    });
+
+    const sampleQuotes = uniqueSortedQuotes.slice(0, 6).map((q) => ({
       id: q.id,
       group: q.group,
       sentiment: q.sentiment,
@@ -117,6 +135,7 @@ export function buildOpenEndedClassificationCsv(
     감성유형: SENTIMENT_LABELS[item.sentiment],
     핵심쟁점: item.subKeyword,
     대표인용추천: item.isRepresentativeQuote ? '예' : '아니오',
+    수동교정: item.manuallyEdited ? '예' : '아니오',
     비식별응답원문: item.redactedText,
   }));
 

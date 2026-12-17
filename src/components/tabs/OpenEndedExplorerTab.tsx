@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
-import { FileSpreadsheet, Filter, MessageSquareQuote, Search, Tag } from 'lucide-react';
+import { Check, Edit3, FileSpreadsheet, Filter, MessageSquareQuote, Search, Tag } from 'lucide-react';
 import {
-  EVAL_DOMAINS,
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
   RESPONDENT_GROUP_LABELS,
   SENTIMENT_LABELS,
   type CurriculumEvalReport,
   type EvalDomain,
+  type OpenEndedClassification,
   type RespondentGroup,
   type SentimentType,
 } from '../../types/evalBridge';
@@ -13,6 +15,7 @@ import { buildOpenEndedClassificationCsv } from '../../services/stats/topicAggre
 
 interface OpenEndedExplorerTabProps {
   report: CurriculumEvalReport;
+  onUpdateClassifications?: (next: OpenEndedClassification[]) => void;
 }
 
 const SENTIMENT_BADGE: Record<SentimentType, string> = {
@@ -28,14 +31,25 @@ const GROUP_BADGE: Record<RespondentGroup, string> = {
   TEACHER: 'bg-amber-50 text-amber-800 border-amber-200',
 };
 
-export function OpenEndedExplorerTab({ report }: OpenEndedExplorerTabProps) {
+export function OpenEndedExplorerTab({
+  report,
+  onUpdateClassifications,
+}: OpenEndedExplorerTabProps) {
   const { topicClusters, openEndedClassifications } = report;
+  const activeDomains = useMemo(
+    () =>
+      normalizeDomainList(
+        report.activeDomains ?? report.schoolProfile.customDomains ?? [...DEFAULT_EVAL_DOMAINS],
+      ),
+    [report.activeDomains, report.schoolProfile.customDomains],
+  );
 
   const [selectedGroup, setSelectedGroup] = useState<RespondentGroup | 'ALL'>('ALL');
   const [selectedSentiment, setSelectedSentiment] = useState<SentimentType | 'ALL'>('ALL');
   const [selectedTopic, setSelectedTopic] = useState<EvalDomain | 'ALL'>('ALL');
   const [onlyRepresentative, setOnlyRepresentative] = useState(false);
   const [query, setQuery] = useState('');
+  const [correctionMode, setCorrectionMode] = useState(false);
 
   const maxTopicMentions = Math.max(1, ...topicClusters.map((c) => c.totalMentions));
 
@@ -64,6 +78,18 @@ export function OpenEndedExplorerTab({ report }: OpenEndedExplorerTabProps) {
     query,
   ]);
 
+  const updateItem = (
+    id: string,
+    patch: Partial<Pick<OpenEndedClassification, 'topic' | 'sentiment' | 'isRepresentativeQuote' | 'subKeyword'>>,
+  ) => {
+    if (!onUpdateClassifications) return;
+    onUpdateClassifications(
+      openEndedClassifications.map((item) =>
+        item.id === id ? { ...item, ...patch, manuallyEdited: true } : item,
+      ),
+    );
+  };
+
   const handleDownloadFilteredCsv = () => {
     const csv = buildOpenEndedClassificationCsv(filteredItems);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -87,18 +113,34 @@ export function OpenEndedExplorerTab({ report }: OpenEndedExplorerTabProps) {
               토픽별 주관식 언급 빈도 및 3주체·감성 분포 (총 {openEndedClassifications.length}건)
             </h3>
             <p className="text-xs text-slate-500">
-              토픽 막대를 클릭하면 하단 여론 탐색기가 해당 영역으로 즉시 필터링됩니다.
+              토픽 카드를 클릭해 필터링하거나, 수동 교정 모드로 AI 오분류를 즉시 바로잡으면 집계와 HWPX가 실시간 반영됩니다.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleDownloadFilteredCsv}
-            disabled={filteredItems.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>주관식 분류 CSV 다운로드 ({filteredItems.length}건)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onUpdateClassifications && (
+              <button
+                type="button"
+                onClick={() => setCorrectionMode((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                  correctionMode
+                    ? 'bg-[#1B365D] text-white border-[#1B365D]'
+                    : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                {correctionMode ? <Check className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
+                <span>{correctionMode ? '분류 교정 완료' : '오분류 수동 교정'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleDownloadFilteredCsv}
+              disabled={filteredItems.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>주관식 분류 CSV ({filteredItems.length}건)</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
@@ -123,7 +165,6 @@ export function OpenEndedExplorerTab({ report }: OpenEndedExplorerTabProps) {
                   </span>
                 </div>
 
-                {/* Stacked Bar by Respondent Group */}
                 <div className="w-full h-3 rounded-full bg-slate-100 overflow-hidden mb-2">
                   <div className="h-full flex" style={{ width: `${widthPct}%` }}>
                     {cluster.byGroupCounts.STUDENT > 0 && (
@@ -227,7 +268,7 @@ export function OpenEndedExplorerTab({ report }: OpenEndedExplorerTabProps) {
             className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
           >
             <option value="ALL">전체 토픽</option>
-            {EVAL_DOMAINS.map((d) => (
+            {activeDomains.map((d) => (
               <option key={d} value={d}>
                 {d}
               </option>
@@ -299,30 +340,95 @@ export function OpenEndedExplorerTab({ report }: OpenEndedExplorerTabProps) {
                     >
                       {RESPONDENT_GROUP_LABELS[item.group]}
                     </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${SENTIMENT_BADGE[item.sentiment]}`}
-                    >
-                      {SENTIMENT_LABELS[item.sentiment]}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-semibold">
-                      {item.topic}
-                    </span>
+                    {correctionMode ? (
+                      <>
+                        <select
+                          aria-label={`${item.id} 감성 교정`}
+                          value={item.sentiment}
+                          onChange={(e) =>
+                            updateItem(item.id, { sentiment: e.target.value as SentimentType })
+                          }
+                          className="rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-bold"
+                        >
+                          <option value="POSITIVE">긍정</option>
+                          <option value="SUGGESTION">건의</option>
+                          <option value="CONCERN">불만·우려</option>
+                          <option value="NEUTRAL">중립</option>
+                        </select>
+                        <select
+                          aria-label={`${item.id} 토픽 교정`}
+                          value={item.topic}
+                          onChange={(e) => updateItem(item.id, { topic: e.target.value })}
+                          className="rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold"
+                        >
+                          {activeDomains.map((d) => (
+                            <option key={d} value={d}>
+                              {d}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    ) : (
+                      <>
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${SENTIMENT_BADGE[item.sentiment]}`}
+                        >
+                          {SENTIMENT_LABELS[item.sentiment]}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[10px] font-semibold">
+                          {item.topic}
+                        </span>
+                      </>
+                    )}
+                    {item.manuallyEdited && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold">
+                        교정됨
+                      </span>
+                    )}
                   </div>
                   <span className="text-[10px] font-mono text-slate-400">{item.id}</span>
                 </div>
 
                 <p className="text-xs text-slate-800 leading-relaxed">{item.redactedText}</p>
 
-                <div className="flex items-center justify-between text-[11px] pt-1">
-                  <span className="inline-flex items-center gap-1 font-semibold text-[#1B365D]">
-                    <Tag className="w-3 h-3" />
-                    {item.subKeyword}
-                  </span>
-                  {item.isRepresentativeQuote && (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                      <MessageSquareQuote className="w-3 h-3" />
-                      대표 인용 추천
+                <div className="flex items-center justify-between gap-2 text-[11px] pt-1">
+                  {correctionMode ? (
+                    <input
+                      type="text"
+                      aria-label={`${item.id} 핵심 키워드 교정`}
+                      value={item.subKeyword}
+                      onChange={(e) => updateItem(item.id, { subKeyword: e.target.value })}
+                      className="flex-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-[#1B365D]"
+                    />
+                  ) : (
+                    <span className="inline-flex items-center gap-1 font-semibold text-[#1B365D]">
+                      <Tag className="w-3 h-3" />
+                      {item.subKeyword}
                     </span>
+                  )}
+
+                  {correctionMode ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateItem(item.id, { isRepresentativeQuote: !item.isRepresentativeQuote })
+                      }
+                      className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border cursor-pointer ${
+                        item.isRepresentativeQuote
+                          ? 'text-amber-700 bg-amber-50 border-amber-200'
+                          : 'text-slate-500 bg-white border-slate-200'
+                      }`}
+                    >
+                      <MessageSquareQuote className="w-3 h-3" />
+                      {item.isRepresentativeQuote ? '대표 인용' : '인용 지정'}
+                    </button>
+                  ) : (
+                    item.isRepresentativeQuote && (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                        <MessageSquareQuote className="w-3 h-3" />
+                        대표 인용 추천
+                      </span>
+                    )
                   )}
                 </div>
               </article>

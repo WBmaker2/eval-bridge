@@ -6,6 +6,7 @@ import {
   BarChart3,
   ChevronDown,
   ChevronUp,
+  Flame,
   Radar,
   Users,
 } from 'lucide-react';
@@ -48,7 +49,6 @@ function GroupedBarSvg({ domains }: { domains: DomainLikertStats[] }) {
       aria-label="영역별 학생·학부모·교직원 5점 척도 만족도 비교 막대 차트"
       className="w-full h-auto"
     >
-      {/* Gridlines 1.0 .. 5.0 */}
       {[1, 2, 3, 4, 5].map((tick) => {
         const y = yScale(tick);
         return (
@@ -83,15 +83,15 @@ function GroupedBarSvg({ domains }: { domains: DomainLikertStats[] }) {
 
         return (
           <g key={d.domain}>
-            {d.isBlindSpot && (
+            {(d.isBlindSpot || d.isTeacherBurnoutGap) && (
               <rect
                 x={padLeft + slotW * idx + 4}
                 y={padTop - 8}
                 width={slotW - 8}
                 height={chartH + 10}
                 rx={8}
-                fill="#FEF2F2"
-                opacity={0.75}
+                fill={d.isBlindSpot ? '#FEF2F2' : '#F5F3FF'}
+                opacity={0.78}
               />
             )}
             {bars.map((b) => {
@@ -129,12 +129,16 @@ function GroupedBarSvg({ domains }: { domains: DomainLikertStats[] }) {
               y={height - 28}
               textAnchor="middle"
               className={`text-[11px] font-semibold ${
-                d.isBlindSpot ? 'fill-red-700' : 'fill-slate-700'
+                d.isBlindSpot
+                  ? 'fill-red-700'
+                  : d.isTeacherBurnoutGap
+                    ? 'fill-violet-700'
+                    : 'fill-slate-700'
               }`}
             >
               {d.domain}
             </text>
-            {d.isBlindSpot && (
+            {d.isBlindSpot ? (
               <text
                 x={cx}
                 y={height - 12}
@@ -143,7 +147,16 @@ function GroupedBarSvg({ domains }: { domains: DomainLikertStats[] }) {
               >
                 Gap +{d.gapMax.toFixed(2)}
               </text>
-            )}
+            ) : d.isTeacherBurnoutGap ? (
+              <text
+                x={cx}
+                y={height - 12}
+                textAnchor="middle"
+                className="fill-violet-700 text-[10px] font-bold tabular-nums"
+              >
+                소진 {d.gapMin.toFixed(2)}
+              </text>
+            ) : null}
           </g>
         );
       })}
@@ -214,7 +227,6 @@ function RadarSvg({ domains }: { domains: DomainLikertStats[] }) {
         );
       })}
 
-      {/* Polygons */}
       <polygon
         points={buildPolygon((d) => d.teacher?.mean ?? null)}
         fill={COLORS.TEACHER}
@@ -241,7 +253,9 @@ function RadarSvg({ domains }: { domains: DomainLikertStats[] }) {
 }
 
 function DumbbellGapChart({ domains }: { domains: DomainLikertStats[] }) {
-  const sorted = [...domains].sort((a, b) => b.gapMax - a.gapMax);
+  const sorted = [...domains].sort(
+    (a, b) => Math.max(b.gapMax, Math.abs(b.gapMin)) - Math.max(a.gapMax, Math.abs(a.gapMin)),
+  );
   const toPct = (score: number) => ((Math.max(1, Math.min(5, score)) - 1) / 4) * 100;
 
   return (
@@ -255,27 +269,38 @@ function DumbbellGapChart({ domains }: { domains: DomainLikertStats[] }) {
 
         return (
           <div key={d.domain} className="space-y-1">
-            <div className="flex items-center justify-between text-xs">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between text-xs gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="font-bold text-slate-800">{d.domain}</span>
                 {d.isBlindSpot && (
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold">
                     <AlertTriangle className="w-3 h-3" />
-                    인식 괴리 경고
+                    수요자 체감 괴리
+                  </span>
+                )}
+                {d.isTeacherBurnoutGap && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 text-[10px] font-bold">
+                    <Flame className="w-3 h-3" />
+                    교직원 소진 신호
                   </span>
                 )}
               </div>
               <span
-                className={`font-bold tabular-nums ${
-                  d.isBlindSpot ? 'text-red-600' : 'text-slate-600'
+                className={`font-bold tabular-nums shrink-0 ${
+                  d.isBlindSpot
+                    ? 'text-red-600'
+                    : d.isTeacherBurnoutGap
+                      ? 'text-violet-700'
+                      : 'text-slate-600'
                 }`}
               >
-                최대 Gap {d.gapMax > 0 ? `+${d.gapMax.toFixed(2)}` : d.gapMax.toFixed(2)}점
+                {d.isTeacherBurnoutGap && !d.isBlindSpot
+                  ? `역방향 ${d.gapMin.toFixed(2)}점`
+                  : `Gap ${d.gapMax > 0 ? `+${d.gapMax.toFixed(2)}` : d.gapMax.toFixed(2)}점`}
               </span>
             </div>
 
             <div className="relative h-7 rounded-lg bg-slate-100/90 px-2 flex items-center">
-              {/* Scale markers */}
               {[2, 3, 4].map((tick) => (
                 <div
                   key={tick}
@@ -284,18 +309,20 @@ function DumbbellGapChart({ domains }: { domains: DomainLikertStats[] }) {
                 />
               ))}
 
-              {/* Connector dumbbell bar */}
               <div
                 style={{
                   left: `${toPct(minV)}%`,
                   width: `${Math.max(1, toPct(maxV) - toPct(minV))}%`,
                 }}
                 className={`absolute h-2 rounded-full ${
-                  d.isBlindSpot ? 'bg-red-300' : 'bg-slate-300'
+                  d.isBlindSpot
+                    ? 'bg-red-300'
+                    : d.isTeacherBurnoutGap
+                      ? 'bg-violet-300'
+                      : 'bg-slate-300'
                 }`}
               />
 
-              {/* Dots */}
               {d.student && (
                 <div
                   style={{ left: `${toPct(d.student.mean)}%` }}
@@ -338,6 +365,7 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
   const [chartType, setChartType] = useState<'bar' | 'radar'>('bar');
   const [showQuestions, setShowQuestions] = useState(false);
   const tableCaptionId = useId();
+  const burnoutDomains = quantSummary.teacherBurnoutDomains ?? [];
 
   const overallMeanAvg =
     quantSummary.domainScores.length > 0
@@ -366,7 +394,7 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
         </div>
 
         <div className="rounded-2xl bg-white border border-slate-200/90 p-4 shadow-xs">
-          <div className="text-xs text-slate-500">전체 영역 3주체 평균</div>
+          <div className="text-xs text-slate-500">전체 영역 3주체 균등 평균</div>
           <div className="mt-1.5 text-2xl font-bold text-[#1B365D] tabular-nums">
             {overallMeanAvg} <span className="text-sm font-medium text-slate-400">/ 5.0</span>
           </div>
@@ -377,7 +405,7 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
 
         <div className="rounded-2xl bg-white border border-red-200/90 p-4 shadow-xs">
           <div className="flex items-center justify-between text-xs text-red-700 font-semibold">
-            <span>인식 괴리(Gap ≥ 0.5) 경고</span>
+            <span>인식 괴리(Gap ≥ +0.5) 경고</span>
             <AlertTriangle className="w-4 h-4 text-red-600" />
           </div>
           <div className="mt-1.5 text-2xl font-bold text-red-700 tabular-nums">
@@ -391,27 +419,37 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
         </div>
 
         <div className="rounded-2xl bg-white border border-slate-200/90 p-4 shadow-xs">
-          <div className="text-xs text-slate-500">전년 대비 하락 영역</div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {quantSummary.decliningTop3.length}개
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>{burnoutDomains.length > 0 ? '교직원 소진 신호 (≤ -0.5)' : '전년 대비 하락 영역'}</span>
+            {burnoutDomains.length > 0 && <Flame className="w-4 h-4 text-violet-600" />}
+          </div>
+          <div
+            className={`mt-1.5 text-2xl font-bold tabular-nums ${
+              burnoutDomains.length > 0 ? 'text-violet-700' : 'text-slate-900'
+            }`}
+          >
+            {burnoutDomains.length > 0
+              ? `${burnoutDomains.length}개 영역`
+              : `${quantSummary.decliningTop3.length}개`}
           </div>
           <div className="mt-1 text-[11px] text-slate-500 truncate">
-            {quantSummary.decliningTop3[0]
-              ? `최대 하락: ${quantSummary.decliningTop3[0].domain} (${quantSummary.decliningTop3[0].yoyDelta?.toFixed(2)})`
-              : '전년도 기준치 미입력 또는 상승'}
+            {burnoutDomains.length > 0
+              ? `최대: ${burnoutDomains[0].domain} (${burnoutDomains[0].gapMin.toFixed(2)})`
+              : quantSummary.decliningTop3[0]
+                ? `최대 하락: ${quantSummary.decliningTop3[0].domain} (${quantSummary.decliningTop3[0].yoyDelta?.toFixed(2)})`
+                : '전년도 기준치 미입력 또는 상승'}
           </div>
         </div>
       </div>
 
       {/* Charts Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        {/* Left: Grouped Bar / Radar Toggle */}
         <div className="xl:col-span-7 rounded-2xl bg-white border border-slate-200/90 p-5 shadow-xs space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-slate-900">영역별 3주체 만족도 비교</h3>
               <p className="text-xs text-slate-500">
-                교직원·학부모·학생 평균 점수 비교 (붉은 음영은 인식 괴리 경고 영역)
+                붉은 음영은 수요자 체감 괴리(+0.5↑), 보라 음영은 교직원 소진 신호(-0.5↓)
               </p>
             </div>
             <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-semibold">
@@ -460,12 +498,11 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
           )}
         </div>
 
-        {/* Right: Dumbbell Blind Spot Gap Chart */}
         <div className="xl:col-span-5 rounded-2xl bg-white border border-slate-200/90 p-5 shadow-xs space-y-4">
           <div>
-            <h3 className="text-sm font-bold text-slate-900">인식 괴리(Blind Spot) 덤벨 차트</h3>
+            <h3 className="text-sm font-bold text-slate-900">양방향 인식 괴리 덤벨 차트</h3>
             <p className="text-xs text-slate-500">
-              교직원 점수 대비 학생·학부모 체감 점수의 간격이 큰 순서대로 정렬
+              수요자 체감 저조(+Gap) 및 교직원 소진 신호(-Gap) 절대 간격 순 정렬
             </p>
           </div>
           <DumbbellGapChart domains={quantSummary.domainScores} />
@@ -480,7 +517,7 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
               영역별 3주체 정량 통계 및 전년 대비 증감표
             </h3>
             <p className="text-xs text-slate-500">
-              AI 추측 없이 클라이언트에서 결정론적으로 산출된 평균(μ), 표준편차(σ), 긍정률(4~5점), Gap 지수
+              3주체 균등 가중 평균(μ)·긍정률(4~5점)과 양방향 Gap 지수를 클라이언트에서 100% 결정론적으로 산출
             </p>
           </div>
           <button
@@ -488,25 +525,22 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
             onClick={() => setShowQuestions((v) => !v)}
             className="inline-flex items-center gap-1 text-xs font-semibold text-[#1B365D] hover:underline cursor-pointer"
           >
-            <span>세부 문항별 점수 {showQuestions ? '접기' : `펼치기 (${quantSummary.questionScores.length}건)`}</span>
+            <span>
+              세부 문항별 점수 {showQuestions ? '접기' : `펼치기 (${quantSummary.questionScores.length}건)`}
+            </span>
             {showQuestions ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
 
-        <div
-          tabIndex={0}
-          role="region"
-          aria-labelledby={tableCaptionId}
-          className="eval-table-wrapper"
-        >
-          <table className="w-full text-xs text-left border-collapse min-w-[760px]">
+        <div tabIndex={0} role="region" aria-labelledby={tableCaptionId} className="eval-table-wrapper">
+          <table className="w-full text-xs text-left border-collapse min-w-[780px]">
             <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
               <tr>
                 <th scope="col" className="px-4 py-3 font-bold">평가 영역</th>
                 <th scope="col" className="px-3 py-3 font-bold text-right text-blue-700">학생 (μ / σ)</th>
                 <th scope="col" className="px-3 py-3 font-bold text-right text-teal-700">학부모 (μ / σ)</th>
                 <th scope="col" className="px-3 py-3 font-bold text-right text-amber-700">교직원 (μ / σ)</th>
-                <th scope="col" className="px-3 py-3 font-bold text-right">긍정률(4~5)</th>
+                <th scope="col" className="px-3 py-3 font-bold text-right">균등 긍정률</th>
                 <th scope="col" className="px-3 py-3 font-bold text-right">Gap(교-학)</th>
                 <th scope="col" className="px-3 py-3 font-bold text-right">Gap(교-부)</th>
                 <th scope="col" className="px-4 py-3 font-bold text-right">전년 대비(Δ)</th>
@@ -516,7 +550,13 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
               {quantSummary.domainScores.map((d) => (
                 <tr
                   key={d.domain}
-                  className={d.isBlindSpot ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50/70'}
+                  className={
+                    d.isBlindSpot
+                      ? 'bg-red-50/40 hover:bg-red-50/70'
+                      : d.isTeacherBurnoutGap
+                        ? 'bg-violet-50/40 hover:bg-violet-50/70'
+                        : 'hover:bg-slate-50/70'
+                  }
                 >
                   <th scope="row" className="px-4 py-3 font-bold text-slate-900 whitespace-nowrap">
                     <div className="flex items-center gap-1.5">
@@ -524,6 +564,11 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
                       {d.isBlindSpot && (
                         <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold">
                           경고
+                        </span>
+                      )}
+                      {d.isTeacherBurnoutGap && (
+                        <span className="px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 text-[10px] font-bold">
+                          소진
                         </span>
                       )}
                     </div>
@@ -558,12 +603,19 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
                       '-'
                     )}
                   </td>
-                  <td className="px-3 py-3 text-right font-semibold text-slate-700">
+                  <td
+                    className="px-3 py-3 text-right font-semibold text-slate-700"
+                    title={`단순 인원 합산 긍정률: ${(d.overallPositiveRatePooled ?? d.overallPositiveRate).toFixed(1)}%`}
+                  >
                     {d.overallPositiveRate.toFixed(1)}%
                   </td>
                   <td
                     className={`px-3 py-3 text-right font-bold ${
-                      (d.gapTeacherStudent ?? 0) >= 0.5 ? 'text-red-600' : 'text-slate-600'
+                      (d.gapTeacherStudent ?? 0) >= 0.5
+                        ? 'text-red-600'
+                        : (d.gapTeacherStudent ?? 0) <= -0.5
+                          ? 'text-violet-700'
+                          : 'text-slate-600'
                     }`}
                   >
                     {d.gapTeacherStudent !== null
@@ -572,7 +624,11 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
                   </td>
                   <td
                     className={`px-3 py-3 text-right font-bold ${
-                      (d.gapTeacherParent ?? 0) >= 0.5 ? 'text-red-600' : 'text-slate-600'
+                      (d.gapTeacherParent ?? 0) >= 0.5
+                        ? 'text-red-600'
+                        : (d.gapTeacherParent ?? 0) <= -0.5
+                          ? 'text-violet-700'
+                          : 'text-slate-600'
                     }`}
                   >
                     {d.gapTeacherParent !== null
@@ -624,6 +680,16 @@ export function ThreePartyChartTab({ report }: ThreePartyChartTabProps) {
                         [{RESPONDENT_GROUP_LABELS[q.group]} · {q.domain}]
                       </span>
                       <span className="text-slate-800">{q.columnName}</span>
+                      {q.reverseScored && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-semibold">
+                          역채점
+                        </span>
+                      )}
+                      {q.scaleMax === 4 && (
+                        <span className="ml-1 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 text-[10px] font-semibold">
+                          4점→5점환산
+                        </span>
+                      )}
                     </div>
                     <div className="shrink-0 text-right tabular-nums">
                       <div

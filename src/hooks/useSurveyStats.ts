@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import {
+  type DepartmentReflectionDoc,
   type EvalDomain,
   type OpenEndedItem,
   type ParsedSurveyDataset,
@@ -7,24 +8,31 @@ import {
   type QuantSummary,
   type RespondentGroup,
 } from '../types/evalBridge';
-import { auditAndRedactOpenEnded } from '../services/parsers/piiRedactor';
+import {
+  auditAndRedactOpenEnded,
+  redactPiiText,
+  type RedactOptions,
+} from '../services/parsers/piiRedactor';
 import { computeQuantSummary } from '../services/stats/likertStats';
 
 export interface UseSurveyStatsResult {
   quantSummary: QuantSummary;
   openEndedItems: OpenEndedItem[];
   piiAuditSummary: PiiAuditSummary;
+  redactedDepartmentDocs: DepartmentReflectionDoc[];
   hasAnySurveyData: boolean;
 }
 
 export function useSurveyStats(
   datasets: Partial<Record<RespondentGroup, ParsedSurveyDataset | null>>,
-  staffNames: string[],
+  redactOptions: RedactOptions,
   previousYearBaseline: Partial<Record<EvalDomain, number>>,
+  activeDomains: string[],
+  departmentDocs: DepartmentReflectionDoc[] = [],
 ): UseSurveyStatsResult {
   const quantSummary = useMemo(
-    () => computeQuantSummary(datasets, previousYearBaseline),
-    [datasets, previousYearBaseline],
+    () => computeQuantSummary(datasets, previousYearBaseline, activeDomains),
+    [datasets, previousYearBaseline, activeDomains],
   );
 
   const { items: openEndedItems, summary: piiAuditSummary } = useMemo(() => {
@@ -56,8 +64,23 @@ export function useSurveyStats(
       }
     }
 
-    return auditAndRedactOpenEnded(rawItems, { staffNames });
-  }, [datasets, staffNames]);
+    return auditAndRedactOpenEnded(rawItems, redactOptions);
+  }, [datasets, redactOptions]);
+
+  // Dynamically re-redact all uploaded department docs whenever staff roster / blocklist / allowlist changes
+  const redactedDepartmentDocs = useMemo(() => {
+    return departmentDocs.map((doc) => {
+      if (doc.fileType === 'pdf' && doc.pdfMode === 'SCANNED_MULTIMODAL') {
+        return doc;
+      }
+      const res = redactPiiText(doc.rawText, redactOptions);
+      return {
+        ...doc,
+        redactedText: res.redactedText,
+        maskedCount: res.maskedCount,
+      };
+    });
+  }, [departmentDocs, redactOptions]);
 
   const hasAnySurveyData = quantSummary.totalRespondents > 0;
 
@@ -65,6 +88,7 @@ export function useSurveyStats(
     quantSummary,
     openEndedItems,
     piiAuditSummary,
+    redactedDepartmentDocs,
     hasAnySurveyData,
   };
 }

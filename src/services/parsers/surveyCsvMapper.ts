@@ -1,10 +1,12 @@
 import Papa from 'papaparse';
-import type {
-  EvalDomain,
-  ParsedSurveyDataset,
-  RespondentGroup,
-  SurveyColumnMapping,
-  SurveyRow,
+import {
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
+  type EvalDomain,
+  type ParsedSurveyDataset,
+  type RespondentGroup,
+  type SurveyColumnMapping,
+  type SurveyRow,
 } from '../../types/evalBridge';
 
 const METADATA_HEADER_PATTERNS = [
@@ -16,36 +18,44 @@ const OPEN_ENDED_HEADER_PATTERNS = [
   /의견|건의|바라는\s*점|자유\s*서술|기타\s*의견|개선\s*사항|느낀\s*점|좋았던\s*점|아쉬운\s*점|제안|서술|주관식|하고\s*싶은\s*말/i,
 ];
 
-const DOMAIN_KEYWORD_RULES: Array<{ domain: EvalDomain; pattern: RegExp }> = [
+const SEMANTIC_KEYWORD_BUCKETS: Array<{ domainMatch: RegExp; columnPattern: RegExp }> = [
   {
-    domain: '수업·평가',
-    pattern: /수업|학습|교수|평가|수행평가|지필|성취|학력|기초학력|교과|교육과정|질문|탐구|디지털|에듀테크|독서/,
+    domainMatch: /수업|교과|학점제|개별화|IEP/,
+    columnPattern:
+      /수업|학습|교수|평가|수행평가|지필|성취|학력|기초학력|교과|교육과정|질문|탐구|디지털|에듀테크|독서|학점제|선택과목|IEP|개별화/,
   },
   {
-    domain: '생활지도·인성',
-    pattern: /생활|인성|학교폭력|교우|친구|존중|배려|상담|마음|정서|규칙|질서|민주시민|자치|학생회|인권|예절/,
+    domainMatch: /자유학기|진로|진학|직업/,
+    columnPattern: /자유학기|진로|진학|입시|대입|고입|직업|전공|면접|수시|정시|적성/,
   },
   {
-    domain: '체험학습·행사',
-    pattern: /체험|행사|현장학습|수학여행|축제|운동회|체육대회|동아리|진로|캠프|발표회|공연|봉사/,
+    domainMatch: /생활|인성|자치|정서/,
+    columnPattern:
+      /생활|인성|학교폭력|교우|친구|존중|배려|상담|마음|정서|규칙|질서|민주시민|자치|학생회|인권|예절/,
   },
   {
-    domain: '방과후·돌봄',
-    pattern: /방과후|돌봄|늘봄|특기적성|야간자율|자율학습|보충/,
+    domainMatch: /체험|행사|창체|동아리/,
+    columnPattern: /체험|행사|현장학습|수학여행|축제|운동회|체육대회|동아리|캠프|발표회|공연|봉사|창체/,
   },
   {
-    domain: '급식·시설·안전',
-    pattern: /급식|식단|시설|화장실|교실|냉난방|안전|보건|위생|청결|등하교|통학|환경|운동장|도서관/,
+    domainMatch: /방과후|돌봄|늘봄/,
+    columnPattern: /방과후|돌봄|늘봄|특기적성|야간자율|자율학습|보충/,
   },
   {
-    domain: '가정소통·행정',
-    pattern: /소통|알림장|가정통신문|홈페이지|문자|연락|행정|민원|공개수업|학부모\s*상담|참여|안내|투명|청렴|업무/,
+    domainMatch: /급식|시설|안전|보건|통학/,
+    columnPattern:
+      /급식|식단|시설|화장실|교실|냉난방|안전|보건|위생|청결|등하교|통학|환경|운동장|도서관|기숙사|편의/,
+  },
+  {
+    domainMatch: /소통|행정|보호자/,
+    columnPattern:
+      /소통|알림장|가정통신문|홈페이지|문자|연락|행정|민원|공개수업|학부모\s*상담|보호자|참여|안내|투명|청렴|업무/,
   },
 ];
 
 /**
  * Normalizes diverse Korean survey Likert strings (Google Forms, Naver Forms, Eureka)
- * into a 1..5 integer. Returns null if the cell does not represent a 5-point Likert response.
+ * into a 1..5 integer. Returns null if the cell does not represent a Likert response.
  */
 export function normalizeLikertValue(raw: unknown): number | null {
   if (raw === null || raw === undefined) return null;
@@ -71,8 +81,7 @@ export function normalizeLikertValue(raw: unknown): number | null {
   // Canonical Korean 5-point scale phrases
   const compact = trimmed.replace(/\s+/g, '');
 
-  // Check negative phrases FIRST so "매우 불만족" / "전혀 그렇지 않다" never match positive substrings ("만족", "그렇다")
-  // 1 point
+  // Check negative phrases FIRST so "매우 불만족" / "전혀 그렇지 않다" never match positive substrings
   if (
     /^(전혀그렇지않다|매우그렇지않다|매우불만족한다?|매우불만족|전혀아니다|전혀동의하지않는다?|매우부족|매우미흡|최하)$/.test(
       compact,
@@ -87,7 +96,6 @@ export function normalizeLikertValue(raw: unknown): number | null {
     return 1;
   }
 
-  // 2 points
   if (
     /^(그렇지않다|그렇지않은편이다|약간그렇지않다|다소그렇지않다|불만족한다?|불만족|대체로그렇지않다|아니다|동의하지않는다?|미흡|부족)$/.test(
       compact,
@@ -98,12 +106,10 @@ export function normalizeLikertValue(raw: unknown): number | null {
     return 2;
   }
 
-  // 3 points
   if (/^(보통이다|보통|그저그렇다|중간|어느쪽도아니다)$/.test(compact) || compact === '보통') {
     return 3;
   }
 
-  // 5 points
   if (
     /^(매우그렇다|매우만족한다?|매우만족|아주그렇다|아주만족|매우동의한다?|매우긍정적|매우우수|최상)$/.test(
       compact,
@@ -114,7 +120,6 @@ export function normalizeLikertValue(raw: unknown): number | null {
     return 5;
   }
 
-  // 4 points
   if (
     /^(그렇다|그런편이다|대체로그렇다|약간그렇다|다소그렇다|만족한다?|만족|동의한다?|긍정적|우수)$/.test(
       compact,
@@ -128,22 +133,62 @@ export function normalizeLikertValue(raw: unknown): number | null {
   return null;
 }
 
-export function guessEvalDomain(columnName: string): EvalDomain {
-  for (const rule of DOMAIN_KEYWORD_RULES) {
-    if (rule.pattern.test(columnName)) {
-      return rule.domain;
+/**
+ * Normalizes a numeric score for 4-point scale conversion and optional reverse scoring.
+ * 4-point scale maps linearly to 1..5: 1 -> 1.00, 2 -> 2.33, 3 -> 3.67, 4 -> 5.00.
+ */
+export function transformLikertScore(
+  rawScore: number,
+  options: { scaleMax?: 4 | 5; reverseScored?: boolean } = {},
+): number {
+  const { scaleMax = 5, reverseScored = false } = options;
+  let scaled = rawScore;
+  if (scaleMax === 4) {
+    const clamped = Math.min(4, Math.max(1, rawScore));
+    scaled = Math.round((1 + ((clamped - 1) / 3) * 4) * 100) / 100;
+  }
+  if (reverseScored) {
+    scaled = Math.round((6 - scaled) * 100) / 100;
+  }
+  return scaled;
+}
+
+export function guessEvalDomain(columnName: string, activeDomains?: string[]): EvalDomain {
+  const domains = normalizeDomainList(activeDomains ?? [...DEFAULT_EVAL_DOMAINS]);
+
+  // 1. Direct bracketed tag or exact domain substring match (e.g., "[자유학기·진로] ...")
+  for (const d of domains) {
+    if (d === '기타') continue;
+    if (columnName.includes(d)) {
+      return d;
+    }
+    // Check sub-tokens split by middot/slash
+    const tokens = d.split(/[·/\s]+/).filter((t) => t.length >= 2);
+    if (tokens.some((t) => columnName.includes(t))) {
+      return d;
     }
   }
+
+  // 2. Semantic keyword bucket matching against currently active domains
+  for (const rule of SEMANTIC_KEYWORD_BUCKETS) {
+    if (rule.columnPattern.test(columnName)) {
+      const target = domains.find((d) => d !== '기타' && rule.domainMatch.test(d));
+      if (target) return target;
+    }
+  }
+
   return '기타';
 }
 
 /**
  * Decodes ArrayBuffer CSV bytes automatically handling UTF-8 (with BOM) and EUC-KR/CP949.
  */
-export function decodeSurveyCsvBytes(buffer: ArrayBuffer): { text: string; encoding: 'UTF-8' | 'EUC-KR' } {
+export function decodeSurveyCsvBytes(buffer: ArrayBuffer): {
+  text: string;
+  encoding: 'UTF-8' | 'EUC-KR';
+} {
   const bytes = new Uint8Array(buffer);
 
-  // Strip UTF-8 BOM if present
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     const text = new TextDecoder('utf-8').decode(bytes.subarray(3));
     return { text, encoding: 'UTF-8' };
@@ -153,40 +198,42 @@ export function decodeSurveyCsvBytes(buffer: ArrayBuffer): { text: string; encod
     const utf8Strict = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     return { text: utf8Strict, encoding: 'UTF-8' };
   } catch {
-    // Fallback to EUC-KR (standard Korean government / Eureka CSV export)
     const eucKr = new TextDecoder('euc-kr').decode(bytes);
     return { text: eucKr, encoding: 'EUC-KR' };
   }
 }
 
-export function parseSurveyCsvText(
-  csvText: string,
-  group: RespondentGroup,
-  fileName: string,
-  encoding: 'UTF-8' | 'EUC-KR' = 'UTF-8',
-): ParsedSurveyDataset {
-  const parsed = Papa.parse<Record<string, string>>(csvText.trim(), {
-    header: true,
-    skipEmptyLines: 'greedy',
-    transformHeader: (header) => header.trim(),
-  });
+function buildDatasetFromRawRows(params: {
+  headers: string[];
+  rawRows: Array<Record<string, string>>;
+  group: RespondentGroup;
+  fileName: string;
+  encoding: 'UTF-8' | 'EUC-KR' | 'XLSX';
+  activeDomains?: string[];
+}): ParsedSurveyDataset {
+  const { headers, rawRows, group, fileName, encoding, activeDomains } = params;
 
-  const headers = (parsed.meta.fields ?? []).filter((h) => h.length > 0);
-  const rawRows = parsed.data;
-
-  // Analyze each column to classify as LIKERT, OPEN_ENDED, or METADATA
   const columns: SurveyColumnMapping[] = headers.map((col) => {
     const nonEmpty: string[] = [];
+    const numericValues: number[] = [];
     let validLikertCount = 0;
     let totalLen = 0;
+    let hasExplicit5 = false;
+    let hasPureNumericOnly = true;
 
     for (const row of rawRows) {
       const val = (row[col] ?? '').trim();
       if (!val) continue;
       nonEmpty.push(val);
       totalLen += val.length;
-      if (normalizeLikertValue(val) !== null) {
+      const parsedVal = normalizeLikertValue(val);
+      if (parsedVal !== null) {
         validLikertCount += 1;
+        numericValues.push(parsedVal);
+        if (parsedVal === 5) hasExplicit5 = true;
+        if (!/^[1-5](?:\.0)?\s*점?$/.test(val)) {
+          hasPureNumericOnly = false;
+        }
       }
     }
 
@@ -209,70 +256,182 @@ export function parseSurveyCsvText(
       kind = 'METADATA';
     }
 
+    // Detect 4-point scale when purely numeric 1..4 with >= 15 responses and zero 5s
+    const maxObserved = numericValues.length > 0 ? Math.max(...numericValues) : 5;
+    const scaleMax: 4 | 5 =
+      kind === 'LIKERT' && hasPureNumericOnly && !hasExplicit5 && maxObserved === 4 && numericValues.length >= 15
+        ? 4
+        : 5;
+
     return {
       columnName: col,
       kind,
-      domain: guessEvalDomain(col),
+      domain: guessEvalDomain(col, activeDomains),
       sampleValues: nonEmpty.slice(0, 3),
       validLikertCount,
       nonEmptyCount,
+      reverseScored: false,
+      scaleMax,
     };
   });
 
-  const rows: SurveyRow[] = rawRows.map((raw, idx) => {
-    const likertScores: Record<string, number> = {};
-    const openEndedTexts: Record<string, string> = {};
-
-    for (const col of columns) {
-      const val = (raw[col.columnName] ?? '').trim();
-      if (!val) continue;
-      if (col.kind === 'LIKERT') {
-        const score = normalizeLikertValue(val);
-        if (score !== null) {
-          likertScores[col.columnName] = score;
-        }
-      } else if (col.kind === 'OPEN_ENDED') {
-        // Ignore trivial filler entries like ".", "-", "없음" only during extraction if desired,
-        // or keep meaningful responses (>= 2 chars and not pure punctuation)
-        if (val.length >= 2 && !/^[-.~!?\s]+$/.test(val)) {
-          openEndedTexts[col.columnName] = val;
-        }
-      }
-    }
-
-    return {
-      rowIndex: idx + 1,
-      group,
-      likertScores,
-      openEndedTexts,
-    };
-  });
-
-  return {
+  const baseDataset: ParsedSurveyDataset = {
     group,
     fileName,
     encoding,
-    rowCount: rows.length,
+    rowCount: rawRows.length,
     columns,
-    rows,
+    rows: [],
+    rawRows,
   };
+
+  return rebuildRowsWithMappings(baseDataset, columns);
 }
 
+export function parseSurveyCsvText(
+  csvText: string,
+  group: RespondentGroup,
+  fileName: string,
+  encoding: 'UTF-8' | 'EUC-KR' = 'UTF-8',
+  activeDomains?: string[],
+): ParsedSurveyDataset {
+  const parsed = Papa.parse<Record<string, string>>(csvText.trim(), {
+    header: true,
+    skipEmptyLines: 'greedy',
+    transformHeader: (header) => header.trim(),
+  });
+
+  const headers = (parsed.meta.fields ?? []).filter((h) => h.length > 0);
+  const rawRows = parsed.data.map((row) => {
+    const clean: Record<string, string> = {};
+    for (const h of headers) {
+      clean[h] = String(row[h] ?? '');
+    }
+    return clean;
+  });
+
+  return buildDatasetFromRawRows({
+    headers,
+    rawRows,
+    group,
+    fileName,
+    encoding,
+    activeDomains,
+  });
+}
+
+/**
+ * Lazily imports SheetJS (`xlsx`) to parse `.xlsx`/`.xls` survey exports from Eureka, NEIS, or Google Forms.
+ */
+export async function parseSurveyExcelBytes(
+  buffer: ArrayBuffer,
+  group: RespondentGroup,
+  fileName: string,
+  activeDomains?: string[],
+): Promise<ParsedSurveyDataset> {
+  const XLSX = await import('xlsx');
+  const workbook = XLSX.read(buffer, { type: 'array' });
+  const firstSheetName = workbook.SheetNames[0];
+  if (!firstSheetName) {
+    throw new Error('엑셀 파일에 유효한 시트가 없습니다.');
+  }
+  const sheet = workbook.Sheets[firstSheetName];
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+
+  // Locate first non-empty header row
+  const headerRowIdx = matrix.findIndex(
+    (row) => Array.isArray(row) && row.filter((cell) => String(cell ?? '').trim().length > 0).length >= 2,
+  );
+  if (headerRowIdx < 0) {
+    throw new Error('엑셀 시트에서 설문 문항 헤더 행을 찾지 못했습니다.');
+  }
+
+  const rawHeaders = (matrix[headerRowIdx] as unknown[]).map((h, i) => {
+    const text = String(h ?? '').trim();
+    return text || `열_${i + 1}`;
+  });
+
+  // Deduplicate identical header names cleanly
+  const seen = new Map<string, number>();
+  const headers = rawHeaders.map((h) => {
+    const count = seen.get(h) ?? 0;
+    seen.set(h, count + 1);
+    return count === 0 ? h : `${h} (${count + 1})`;
+  });
+
+  const rawRows: Array<Record<string, string>> = [];
+  for (let r = headerRowIdx + 1; r < matrix.length; r++) {
+    const rowArr = matrix[r] as unknown[];
+    if (!Array.isArray(rowArr)) continue;
+    const obj: Record<string, string> = {};
+    let hasValue = false;
+    for (let c = 0; c < headers.length; c++) {
+      const val = String(rowArr[c] ?? '').trim();
+      if (val) hasValue = true;
+      obj[headers[c]] = val;
+    }
+    if (hasValue) rawRows.push(obj);
+  }
+
+  return buildDatasetFromRawRows({
+    headers,
+    rawRows,
+    group,
+    fileName,
+    encoding: 'XLSX',
+    activeDomains,
+  });
+}
+
+export async function parseSurveyFile(
+  file: File,
+  group: RespondentGroup,
+  activeDomains?: string[],
+): Promise<ParsedSurveyDataset> {
+  const lower = file.name.toLowerCase();
+  const buffer = await file.arrayBuffer();
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+    return parseSurveyExcelBytes(buffer, group, file.name, activeDomains);
+  }
+  const { text, encoding } = decodeSurveyCsvBytes(buffer);
+  return parseSurveyCsvText(text, group, file.name, encoding, activeDomains);
+}
+
+/**
+ * Rebuilds parsed survey rows when a user changes column kind (LIKERT / OPEN_ENDED / METADATA / EXCLUDED),
+ * domain assignment, 4-point scale toggle, or reverse scoring.
+ */
 export function rebuildRowsWithMappings(
   dataset: ParsedSurveyDataset,
-  rawRowsTextMap: Array<Record<string, string>>,
   updatedColumns: SurveyColumnMapping[],
+  overrideRawRows?: Array<Record<string, string>>,
 ): ParsedSurveyDataset {
-  const rows: SurveyRow[] = rawRowsTextMap.map((raw, idx) => {
+  const sourceRows = overrideRawRows ?? dataset.rawRows;
+
+  if (!sourceRows || sourceRows.length === 0) {
+    // Fallback if dataset came from a legacy snapshot without rawRows: only update column metadata
+    return {
+      ...dataset,
+      columns: updatedColumns,
+    };
+  }
+
+  const rows: SurveyRow[] = sourceRows.map((raw, idx) => {
     const likertScores: Record<string, number> = {};
     const openEndedTexts: Record<string, string> = {};
 
     for (const col of updatedColumns) {
+      if (col.kind === 'METADATA' || col.kind === 'EXCLUDED') continue;
       const val = (raw[col.columnName] ?? '').trim();
       if (!val) continue;
       if (col.kind === 'LIKERT') {
-        const score = normalizeLikertValue(val);
-        if (score !== null) likertScores[col.columnName] = score;
+        const rawScore = normalizeLikertValue(val);
+        if (rawScore !== null) {
+          likertScores[col.columnName] = transformLikertScore(rawScore, {
+            scaleMax: col.scaleMax ?? 5,
+            reverseScored: Boolean(col.reverseScored),
+          });
+        }
       } else if (col.kind === 'OPEN_ENDED') {
         if (val.length >= 2 && !/^[-.~!?\s]+$/.test(val)) {
           openEndedTexts[col.columnName] = val;
@@ -292,5 +451,7 @@ export function rebuildRowsWithMappings(
     ...dataset,
     columns: updatedColumns,
     rows,
+    rowCount: rows.length,
+    rawRows: sourceRows,
   };
 }

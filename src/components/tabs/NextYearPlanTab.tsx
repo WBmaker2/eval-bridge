@@ -1,6 +1,8 @@
+import { useMemo } from 'react';
 import { ClipboardList, MessageSquareText, Plus, Trash2 } from 'lucide-react';
 import {
-  EVAL_DOMAINS,
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
   type CurriculumEvalReport,
   type EvalDomain,
   type NextYearActionItem,
@@ -27,6 +29,14 @@ export function NextYearPlanTab({
 }: NextYearPlanTabProps) {
   const { schoolProfile, quantSummary, nextYearActionPlan, workshopDiscussionPrompts } = report;
 
+  const activeDomains = useMemo(
+    () =>
+      normalizeDomainList(
+        report.activeDomains ?? report.schoolProfile.customDomains ?? [...DEFAULT_EVAL_DOMAINS],
+      ),
+    [report.activeDomains, report.schoolProfile.customDomains],
+  );
+
   const updateActionField = <K extends keyof NextYearActionItem>(
     id: string,
     field: K,
@@ -41,7 +51,7 @@ export function NextYearPlanTab({
     const newItem: NextYearActionItem = {
       id: `ACT-${nextYearActionPlan.length + 1}`,
       priority: 'P2',
-      domain: '수업·평가',
+      domain: activeDomains[0] ?? '수업·평가',
       currentIssue: '현행 문제점을 입력하세요.',
       nextYearGoal: `${schoolProfile.nextAcademicYear}학년도 개선 목표를 입력하세요.`,
       actionItems: ['구체적 추진 방안을 입력하세요.'],
@@ -74,13 +84,13 @@ export function NextYearPlanTab({
   return (
     <div className="space-y-8">
       {/* Export Control Banner */}
-      <section className="rounded-2xl bg-white border border-slate-200/90 p-5 shadow-xs flex flex-col md:flex-row md:items-center md:justify-between gap-4 no-print">
+      <section className="rounded-2xl bg-white border border-slate-200/90 p-5 shadow-xs space-y-3 no-print">
         <div className="space-y-1">
           <h3 className="text-sm font-bold text-slate-900">
-            보고서·대토론회 발제지 편집 및 원클릭 출력
+            보고서·대토론회 발제지 편집 및 원클릭 출력 (차트 삽입 · 공문서 표준형 지원)
           </h3>
           <p className="text-xs text-slate-500">
-            아래 표의 담당 부서·예산·추진 시기·발제 질문을 수정하면 즉시 반영되어 <code>.hwpx</code> 파일과 A4 인쇄물에 그대로 출력됩니다.
+            아래 과제·발제 질문을 수정하면 자동 저장되며, 모던 보고서형(차트 PNG 포함) 또는 행정 공문서형(함초롬바탕·결재란·쪽번호) <code>.hwpx</code>와 부서별 과제 ZIP으로 즉시 출력됩니다.
           </p>
         </div>
         <ExportToolbar report={report} />
@@ -138,7 +148,7 @@ export function NextYearPlanTab({
                     }
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-[#1B365D]"
                   >
-                    {EVAL_DOMAINS.map((d) => (
+                    {activeDomains.map((d) => (
                       <option key={d} value={d}>
                         {d}
                       </option>
@@ -242,7 +252,7 @@ export function NextYearPlanTab({
         </div>
       </section>
 
-      {/* Part 2: Staff Curriculum Workshop Handout (A4 Printable Sheet) */}
+      {/* Part 2: Staff Curriculum Workshop Handout */}
       <section className="rounded-2xl bg-white border border-slate-200/90 p-6 shadow-xs space-y-5 print-page-break print-card">
         <div className="border-b-2 border-[#1B365D] pb-4 flex flex-col sm:flex-row sm:items-end justify-between gap-2">
           <div>
@@ -259,7 +269,6 @@ export function NextYearPlanTab({
           </div>
         </div>
 
-        {/* Blind Spot TOP 3 Snapshot for Tabletop Discussion */}
         <div className="space-y-2">
           <h4 className="text-xs font-bold text-[#1B365D] uppercase tracking-wider">
             1. 우리 학교 3주체 인식 괴리(Blind Spot) TOP 3 핵심 수치
@@ -288,7 +297,6 @@ export function NextYearPlanTab({
           </div>
         </div>
 
-        {/* Editable Workshop Agendas */}
         <div className="space-y-3">
           <h4 className="text-xs font-bold text-[#1B365D] uppercase tracking-wider">
             2. 분임별 집중 토의 안건 및 발제 질문 ({workshopDiscussionPrompts.length}개)
@@ -342,7 +350,6 @@ export function NextYearPlanTab({
           </div>
         </div>
 
-        {/* Printable Tabletop Agreement Memo Box */}
         <div className="pt-2 print-break-inside-avoid">
           <h4 className="text-xs font-bold text-[#1B365D] uppercase tracking-wider mb-2">
             3. 분임 협의 합의안 기록란

@@ -1,35 +1,64 @@
-import type { CurriculumEvalReport } from '../../../types/evalBridge';
+import type { CurriculumEvalReport, HwpxReportFormat } from '../../../types/evalBridge';
+import type { HwpxEmbeddedImage } from '../svgChartRenderer';
 import {
+  buildApprovalBlockTableXml,
+  buildImageParagraphXml,
   buildParagraphXml,
   buildSectionOpenXml,
   buildTableXml,
   type TableCellSpec,
 } from './owpmlHelpers';
 
+export interface BuildReportSectionOptions {
+  format?: HwpxReportFormat;
+  chartImages?: HwpxEmbeddedImage[];
+  includeApprovalBox?: boolean;
+}
+
 /**
  * Generates Contents/section0.xml for the formal End-of-Year Curriculum Evaluation
- * & Next-Year Improvement Plan Report (.hwpx).
+ * & Next-Year Improvement Plan Report (.hwpx) with optional embedded charts and official Korean document formatting.
  */
-export function buildReportSectionXml(report: CurriculumEvalReport): string {
+export function buildReportSectionXml(
+  report: CurriculumEvalReport,
+  options: BuildReportSectionOptions = {},
+): string {
+  const {
+    format = 'MODERN',
+    chartImages = [],
+    includeApprovalBox = format === 'OFFICIAL',
+  } = options;
+  const isOfficial = format === 'OFFICIAL';
+
   const { schoolProfile, quantSummary, topicClusters, blindSpots, swotAnalysis, nextYearActionPlan } =
     report;
   const parts: string[] = [];
   let pId = 2;
   let tblId = 100;
+  let picId = 500;
+
+  const h = (idx: number, text: string) => {
+    const prefixes = isOfficial ? ['1.', '2.', '3.', '4.', '5.'] : ['Ⅰ.', 'Ⅱ.', 'Ⅲ.', 'Ⅳ.', 'Ⅴ.'];
+    return `${prefixes[idx]} ${text}`;
+  };
 
   const title = `${schoolProfile.academicYear}학년도 학교교육과정 평가 결과 및 ${schoolProfile.nextAcademicYear}학년도 개선 과제 보고서`;
-  parts.push(buildSectionOpenXml(title));
+  parts.push(buildSectionOpenXml(title, { includePageNumberFooter: isOfficial }));
 
   parts.push(
     buildParagraphXml(
-      `${schoolProfile.schoolName} | 작성일: ${new Date(report.createdAt).toLocaleDateString('ko-KR')} | 총 참여 ${quantSummary.totalRespondents}명`,
+      `${schoolProfile.schoolName} (${schoolProfile.schoolLevel}) | 작성일: ${new Date(report.createdAt).toLocaleDateString('ko-KR')} | 총 참여 ${quantSummary.totalRespondents}명`,
       { id: pId++, paraPrId: 2, charPrId: 6 },
     ),
   );
 
+  if (includeApprovalBox) {
+    parts.push(buildApprovalBlockTableXml(tblId++, pId++));
+  }
+
   // Section 1: Overview & 3-party response status
   parts.push(
-    buildParagraphXml('Ⅰ. 평가 개요 및 3주체 설문 참여 현황', {
+    buildParagraphXml(h(0, '평가 개요 및 3주체 설문 참여 현황'), {
       id: pId++,
       paraPrId: 3,
       charPrId: 2,
@@ -86,9 +115,9 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
     }),
   );
 
-  // Section 2: 3-Party Satisfaction & Blind Spot Gap Comparison Table
+  // Section 2: 3-Party Satisfaction & Blind Spot Gap Comparison Table (+ Embedded Charts)
   parts.push(
-    buildParagraphXml('Ⅱ. 영역별 3주체 만족도 및 인식 격차(Blind Spot Gap) 비교', {
+    buildParagraphXml(h(1, '영역별 3주체 만족도 및 인식 격차(Blind Spot Gap) 비교'), {
       id: pId++,
       paraPrId: 3,
       charPrId: 2,
@@ -97,10 +126,31 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
 
   parts.push(
     buildParagraphXml(
-      '※ 인식 격차(Gap) = 교직원 평균 - 학생/학부모 평균 (+0.50점 이상 시 수요자 체감 저조 경고 표시)',
+      '※ 인식 격차(Gap) = 교직원 평균 - 학생/학부모 평균 (+0.50점↑ 수요자 체감 저조 경고 / -0.50점↓ 교직원 소진 신호, 긍정률은 3주체 균등 가중)',
       { id: pId++, paraPrId: 0, charPrId: 6 },
     ),
   );
+
+  for (const img of chartImages) {
+    parts.push(
+      buildImageParagraphXml({
+        pId: pId++,
+        picId: picId++,
+        binItemIdRef: img.id,
+        widthPx: img.widthPx,
+        heightPx: img.heightPx,
+      }),
+    );
+    if (img.caption) {
+      parts.push(
+        buildParagraphXml(img.caption, {
+          id: pId++,
+          paraPrId: 1,
+          charPrId: 6,
+        }),
+      );
+    }
+  }
 
   const scoreRows: TableCellSpec[][] = [
     [
@@ -108,12 +158,16 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
       { text: '학생 평균' },
       { text: '학부모 평균' },
       { text: '교직원 평균' },
-      { text: '긍정률(%)' },
+      { text: '균등 긍정률' },
       { text: '최대 Gap' },
       { text: '전년 대비' },
     ],
     ...quantSummary.domainScores.map((d) => {
-      const gapStr = d.gapMax > 0 ? `+${d.gapMax.toFixed(2)}` : d.gapMax.toFixed(2);
+      const gapStr = d.isTeacherBurnoutGap && !d.isBlindSpot
+        ? `${d.gapMin.toFixed(2)} (소진)`
+        : d.gapMax > 0
+          ? `+${d.gapMax.toFixed(2)}`
+          : d.gapMax.toFixed(2);
       const yoyStr =
         d.yoyDelta !== undefined
           ? `${d.yoyDelta > 0 ? '+' : ''}${d.yoyDelta.toFixed(2)}`
@@ -146,7 +200,7 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
 
   // Section 3: Open-ended summary + SWOT 4-Quadrant Table
   parts.push(
-    buildParagraphXml('Ⅲ. 주관식 핵심 여론 요약 및 SWOT 종합 분석', {
+    buildParagraphXml(h(2, '주관식 핵심 여론 요약 및 SWOT 종합 분석'), {
       id: pId++,
       paraPrId: 3,
       charPrId: 2,
@@ -161,7 +215,7 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
         { text: '감성 분포(긍정/건의/불만)' },
         { text: '주요 핵심 쟁점' },
       ],
-      ...topicClusters.slice(0, 6).map((c) => [
+      ...topicClusters.slice(0, 7).map((c) => [
         { text: c.topic, charPrId: 3, borderFillId: 5 },
         {
           text: `총 ${c.totalMentions}건\n(학${c.byGroupCounts.STUDENT}/부${c.byGroupCounts.PARENT}/교${c.byGroupCounts.TEACHER})`,
@@ -214,17 +268,19 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
 
   // Section 4: Blind Spots Triangulation Diagnosis
   parts.push(
-    buildParagraphXml('Ⅳ. 3주체 삼각검증 기반 최우선 인식 괴리(Blind Spot) 진단', {
+    buildParagraphXml(h(3, '3주체 삼각검증 기반 최우선 인식 괴리(Blind Spot) 진단'), {
       id: pId++,
       paraPrId: 3,
       charPrId: 2,
     }),
   );
 
+  const subPrefixes = ['가.', '나.', '다.', '라.', '마.', '바.', '사.'];
   for (let i = 0; i < blindSpots.length; i++) {
     const bs = blindSpots[i];
+    const itemPrefix = isOfficial ? subPrefixes[i] ?? `${i + 1})` : `${i + 1}.`;
     parts.push(
-      buildParagraphXml(`${i + 1}. [${bs.domain}] ${bs.title}`, {
+      buildParagraphXml(`${itemPrefix} [${bs.domain}] ${bs.title}`, {
         id: pId++,
         paraPrId: 0,
         charPrId: 3,
@@ -233,7 +289,7 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
     parts.push(
       buildParagraphXml(
         `  - 정량 근거: ${bs.quantEvidence}\n  - 현장 목소리: ${bs.studentParentVoice.join(' / ')}\n  - 부서 반성 연계: ${bs.departmentContext}\n  - 근본 원인 진단: ${bs.rootCause}`,
-        { id: pId++, paraPrId: 0, charPrId: 4 },
+        { id: pId++, paraPrId: isOfficial ? 4 : 0, charPrId: 4 },
       ),
     );
   }
@@ -241,7 +297,7 @@ export function buildReportSectionXml(report: CurriculumEvalReport): string {
   // Section 5: Next-Year Action Plan Matrix
   parts.push(
     buildParagraphXml(
-      `Ⅴ. ${schoolProfile.nextAcademicYear}학년도 학교교육계획 반영 중점 개선 과제 매트릭스`,
+      h(4, `${schoolProfile.nextAcademicYear}학년도 학교교육계획 반영 중점 개선 과제 매트릭스`),
       { id: pId++, paraPrId: 3, charPrId: 2 },
     ),
   );

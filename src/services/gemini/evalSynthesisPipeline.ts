@@ -1,11 +1,11 @@
 import type { GoogleGenAI } from '@google/genai';
 import {
-  nextYearPlanJsonSchema,
-  nextYearPlanZodSchema,
-  triangulationInsightJsonSchema,
-  triangulationInsightZodSchema,
+  buildNextYearPlanSchemas,
+  buildTriangulationSchemas,
 } from '../../schemas/evalSchemas';
 import {
+  DEFAULT_EVAL_DOMAINS,
+  normalizeDomainList,
   RESPONDENT_GROUP_LABELS,
   type BlindSpotInsight,
   type CurriculumEvalReport,
@@ -21,19 +21,28 @@ import {
   type TopicCluster,
   type WorkshopDiscussionPrompt,
 } from '../../types/evalBridge';
+import { guessEvalDomain } from '../parsers/surveyCsvMapper';
 import { aggregateTopicClusters } from '../stats/topicAggregator';
-import { runStructuredInteraction } from './geminiClient';
+import {
+  GEMINI_MODEL,
+  runStructuredInteraction,
+  runStructuredInteractionWithMeta,
+} from './geminiClient';
 
 export interface TriangulationInput {
   schoolProfile: SchoolProfile;
+  activeDomains?: string[];
   quantSummary: QuantSummary;
   topicClusters: TopicCluster[];
   departmentDocs: DepartmentReflectionDoc[];
   previousYearBaseline: Partial<Record<EvalDomain, number>>;
+  model?: string;
+  signal?: AbortSignal;
 }
 
 export function buildTriangulationPrompt(data: TriangulationInput): string {
   const { schoolProfile, quantSummary, topicClusters, departmentDocs, previousYearBaseline } = data;
+  const activeDomains = normalizeDomainList(data.activeDomains ?? schoolProfile.customDomains);
 
   const quantTableText = quantSummary.domainScores
     .map((d) => {
@@ -43,7 +52,13 @@ export function buildTriangulationPrompt(data: TriangulationInput): string {
       const gTP = d.gapTeacherParent !== null ? `${d.gapTeacherParent > 0 ? '+' : ''}${d.gapTeacherParent}` : '-';
       const gTS = d.gapTeacherStudent !== null ? `${d.gapTeacherStudent > 0 ? '+' : ''}${d.gapTeacherStudent}` : '-';
       const yoy = d.yoyDelta !== undefined ? `전년대비 ${d.yoyDelta > 0 ? '+' : ''}${d.yoyDelta}` : '전년자료없음';
-      return `- [${d.domain}] 학생: ${s} | 학부모: ${p} | 교직원: ${t} | Gap(교사-학부모): ${gTP}, Gap(교사-학생): ${gTS} | 블라인드스팟경고: ${d.isBlindSpot ? '예' : '아니오'} | ${yoy}`;
+      const flags = [
+        d.isBlindSpot ? '수요자체감괴리경고(+0.5↑)' : null,
+        d.isTeacherBurnoutGap ? '교직원소진신호(-0.5↓)' : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+      return `- [${d.domain}] 학생: ${s} | 학부모: ${p} | 교직원: ${t} | 균등긍정률: ${d.overallPositiveRate}% | Gap(교-부): ${gTP}, Gap(교-학): ${gTS} | 신호: ${flags || '정상'} | ${yoy}`;
     })
     .join('\n');
 
@@ -74,7 +89,14 @@ ${quotes || '    · 없음'}`;
   const deptText =
     departmentDocs.length > 0
       ? departmentDocs
-          .map((doc) => `### 부서 반성자료: ${doc.departmentName} (${doc.fileName})\n${doc.redactedText}`)
+          .map((doc) => {
+            if (doc.fileType === 'pdf' && doc.pdfMode === 'SCANNED_MULTIMODAL') {
+              return doc.allowMultimodalUpload
+                ? `### 부서 반성자료: ${doc.departmentName} (${doc.fileName} — 스캔 PDF 멀티모달 첨부)`
+                : `### 부서 반성자료: ${doc.departmentName} (${doc.fileName} — 스캔 PDF 미전송 보류)`;
+            }
+            return `### 부서 반성자료: ${doc.departmentName} (${doc.fileName})\n${doc.redactedText}`;
+          })
           .join('\n\n---\n\n')
       : '(업로드된 부서 반성자료 없음 — 설문 정량/정성 데이터 중심으로 분석)';
 
@@ -84,14 +106,15 @@ ${quotes || '    · 없음'}`;
     .join(', ');
 
   return `당신은 대한민국 학교 교육과정 평가 및 기획 수석 컨설턴트입니다.
-아래 학교의 **① 3주체(학생·학부모·교직원) 객관식 통계·인식 괴리(Gap)**, **② 대량 주관식 군집 분석 결과**, **③ 부서별 연간 반성자료**를 삼각검증(Triangulation)하여 분석하세요.
+아래 학교의 **① 3주체(학생·학부모·교직원) 객관식 통계·양방향 인식 괴리(Gap)**, **② 대량 주관식 군집 분석 결과**, **③ 부서별 연간 반성자료**를 삼각검증(Triangulation)하여 분석하세요.
 
-반드시 **Python code_execution 도구**를 사용해 3주체 인식 괴리(Gap), 영역별 우선순위 점수, 주관식 불만/건의 비중과 객관식 점수의 상관성을 교차 검산한 뒤 최종 JSON을 작성하세요.
+반드시 **Python code_execution 도구**를 사용해 3주체 인식 괴리(Gap), 교직원 소진 역방향 격차(-0.5 이하), 영역별 우선순위 점수, 주관식 불만/건의 비중과 객관식 점수의 상관성을 교차 검산한 뒤 최종 JSON을 작성하세요.
 
 [학교 기본 정보]
 - 학교명: ${schoolProfile.schoolName} (${schoolProfile.schoolLevel})
 - 평가 대상 학년도: ${schoolProfile.academicYear}학년도 → 차년도: ${schoolProfile.nextAcademicYear}학년도
 - 학교 중점 교육목표/비전: ${schoolProfile.visionOrGoal || '배움과 성장이 있는 행복한 학교 교육과정 운영'}
+- 적용 평가 영역: ${activeDomains.join(', ')}
 - 참여 인원: 학생 ${quantSummary.respondentCounts.STUDENT}명, 학부모 ${quantSummary.respondentCounts.PARENT}명, 교직원 ${quantSummary.respondentCounts.TEACHER}명 (총 ${quantSummary.totalRespondents}명)
 - 전년도 영역별 평균 기준치: ${baselineText || '미입력'}
 
@@ -104,12 +127,13 @@ ${topLowQuestions || '없음'}
 [2. 주관식 토픽별 집계 및 대표 의견]
 ${topicSummaryText || '주관식 응답 없음'}
 
-[3. 부서별 연간 반성자료 전문 (비식별 처리됨)]
+[3. 부서별 연간 반성자료 전문 (클라이언트 비식별 처리 완료)]
 ${deptText}
 
 [작성 지침]
 1. executiveSummary: 학교 전체 평가 결과를 핵심 수치와 함께 3~4문장으로 명료하게 요약.
-2. blindSpots: 3주체 인식 괴리(특히 교직원 대비 학생/학부모 점수가 0.5점 이상 낮거나, 주관식 불만·건의가 집중된 영역) 최우선 진단 항목 3~5건을 도출.
+2. blindSpots: 3주체 인식 괴리(교직원 대비 학생/학부모 점수가 0.5점 이상 낮거나, 반대로 교직원만 -0.5점 이하로 낮은 소진 신호, 또는 주관식 불만·건의 집중 영역) 최우선 진단 항목 3~5건을 도출.
+   - domain은 반드시 적용 평가 영역(${activeDomains.join(', ')}) 중 하나를 선택.
    - 반드시 실제 수치(quantEvidence), 실제 주관식 목소리 요약(studentParentVoice), 부서 반성자료에서 확인된 내부 원인(departmentContext), 근본 원인 진단(rootCause)을 삼각검증으로 연결할 것.
    - 근거 없는 일반론 금지. 우리 학교 실제 데이터에 기반할 것.
 3. swotAnalysis: 우리 학교 데이터에 기반한 강점(strengths), 약점(weaknesses), 기회(opportunities), 위협(threats) 각 3~4개 항목.`;
@@ -117,6 +141,7 @@ ${deptText}
 
 function buildStage3Prompt(
   schoolProfile: SchoolProfile,
+  activeDomains: string[],
   quantSummary: QuantSummary,
   triangulation: {
     executiveSummary: string;
@@ -130,6 +155,7 @@ function buildStage3Prompt(
 [학교 정보]
 - 학교명: ${schoolProfile.schoolName} (${schoolProfile.schoolLevel})
 - 차년도: ${schoolProfile.nextAcademicYear}학년도
+- 적용 평가 영역: ${activeDomains.join(', ')}
 - 교육 비전: ${schoolProfile.visionOrGoal || '학생 주도성과 공동체 신뢰를 높이는 교육과정'}
 - 총 설문 참여: ${quantSummary.totalRespondents}명
 
@@ -146,19 +172,19 @@ ${JSON.stringify(triangulation.swotAnalysis, null, 2)}
 1. nextYearActionPlan (5~7개 과제):
    - id: "ACT-1", "ACT-2"...
    - priority: "P1"(최우선 즉시 개선), "P2"(중점 추진), "P3"(지속 개선)
-   - domain: 평가 영역 중 선택
+   - domain: 적용 평가 영역(${activeDomains.join(', ')}) 중 선택
    - currentIssue: 수치·주관식·부서반성 근거를 포함한 현행 문제점
    - nextYearGoal: 측정 가능한 차년도 목표(SMART)
    - actionItems: 학교 현장에서 바로 실행 가능한 구체적 세부 추진 방안 2~4개
    - ownerDepartment: 담당 부서명 (예: 교무기획부, 교육과정연구부, 생활안전부, 행정실 등)
    - budgetHint: 현실적인 예산·자원 힌트 (예: "교과협의회 운영비 150만 원 활용", "예산 미소요·학사일정 조정")
-   - timeline: 추진 시기 (예: "2027. 2월~상시", "1학기 개학 전 완료")
-   - successMetric: 차년도 평가 시 달성 여부를 검증할 정량 지표 (예: "학생 수업·평가 만족도 3.2 → 3.9점 이상, 교사-학생 Gap 0.5 미만")
+   - timeline: 추진 시기 (예: "${schoolProfile.nextAcademicYear}. 2월~상시", "1학기 개학 전 완료")
+   - successMetric: 차년도 평가 시 달성 여부를 검증할 정량 지표
 2. workshopDiscussionPrompts (4~5개 대토론회 안건):
    - 연말 교직원 교육과정 대토론회(워크숍) 분임 토의용 발제지.
    - id: "WS-1", "WS-2"...
    - agendaTitle: 토의 주제명
-   - relatedDomain: 관련 영역
+   - relatedDomain: 적용 평가 영역 중 선택
    - backgroundStat: 발제 근거 수치 및 현장 목소리 요약 (1~2문장)
    - guidingQuestions: 분임에서 실질적인 합의를 이끌어낼 발제 질문 2~3개`;
 }
@@ -170,15 +196,26 @@ export async function runStage2Triangulation(
   executiveSummary: string;
   blindSpots: BlindSpotInsight[];
   swotAnalysis: SwotAnalysis;
+  codeExecutionNotes?: string;
 }> {
-  const promptText = buildTriangulationPrompt(input);
-  const pdfDocs = input.departmentDocs.filter((d) => d.fileType === 'pdf' && d.pdfBase64);
+  const activeDomains = normalizeDomainList(input.activeDomains ?? input.schoolProfile.customDomains);
+  const { jsonSchema, zodSchema } = buildTriangulationSchemas(activeDomains);
+  const promptText = buildTriangulationPrompt({ ...input, activeDomains });
+
+  // Zero-PII Hybrid Rule: ONLY send raw PDF binary for scanned PDFs explicitly approved by user
+  const scannedPdfDocs = input.departmentDocs.filter(
+    (d) =>
+      d.fileType === 'pdf' &&
+      d.pdfMode === 'SCANNED_MULTIMODAL' &&
+      d.allowMultimodalUpload === true &&
+      Boolean(d.pdfBase64),
+  );
 
   const interactionInput =
-    pdfDocs.length > 0
+    scannedPdfDocs.length > 0
       ? [
           { type: 'text' as const, text: promptText },
-          ...pdfDocs.map((doc) => ({
+          ...scannedPdfDocs.map((doc) => ({
             type: 'document' as const,
             data: doc.pdfBase64!,
             mime_type: 'application/pdf' as const,
@@ -186,94 +223,111 @@ export async function runStage2Triangulation(
         ]
       : promptText;
 
-  return runStructuredInteraction({
+  const { data, codeExecutionNotes } = await runStructuredInteractionWithMeta({
     client,
+    model: input.model ?? input.schoolProfile.modelId ?? GEMINI_MODEL,
     input: interactionInput,
     systemInstruction:
-      '당신은 한국 초·중·고 학교교육과정 평가 데이터 분석 전문가입니다. Python code_execution으로 3주체 격차와 빈도를 검산한 뒤 근거 기반 JSON을 출력하세요.',
-    jsonSchema: triangulationInsightJsonSchema,
-    zodSchema: triangulationInsightZodSchema,
+      '당신은 한국 초·중·고·특수학교 교육과정 평가 데이터 분석 전문가입니다. Python code_execution으로 3주체 격차와 빈도를 검산한 뒤 근거 기반 JSON을 출력하세요.',
+    jsonSchema,
+    zodSchema,
     thinkingLevel: input.schoolProfile.deepAnalysis ? 'high' : 'medium',
     enableCodeExecution: true,
+    signal: input.signal,
   });
+
+  return {
+    ...data,
+    codeExecutionNotes,
+  };
 }
 
 export async function runStage3NextYearPlan(
   client: GoogleGenAI,
-  schoolProfile: SchoolProfile,
-  quantSummary: QuantSummary,
-  triangulation: {
-    executiveSummary: string;
-    blindSpots: BlindSpotInsight[];
-    swotAnalysis: SwotAnalysis;
+  params: {
+    schoolProfile: SchoolProfile;
+    activeDomains?: string[];
+    quantSummary: QuantSummary;
+    triangulation: {
+      executiveSummary: string;
+      blindSpots: BlindSpotInsight[];
+      swotAnalysis: SwotAnalysis;
+    };
+    model?: string;
+    signal?: AbortSignal;
   },
 ): Promise<{
   nextYearActionPlan: NextYearActionItem[];
   workshopDiscussionPrompts: WorkshopDiscussionPrompt[];
 }> {
+  const activeDomains = normalizeDomainList(params.activeDomains ?? params.schoolProfile.customDomains);
+  const { jsonSchema, zodSchema } = buildNextYearPlanSchemas(activeDomains);
+
   return runStructuredInteraction({
     client,
-    input: buildStage3Prompt(schoolProfile, quantSummary, triangulation),
+    model: params.model ?? params.schoolProfile.modelId ?? GEMINI_MODEL,
+    input: buildStage3Prompt(
+      params.schoolProfile,
+      activeDomains,
+      params.quantSummary,
+      params.triangulation,
+    ),
     systemInstruction:
       '당신은 한국 학교교육과정 운영계획 수립 및 교직원 워크숍 퍼실리테이션 전문가입니다. 지정된 JSON 스키마에 맞춰 실행 가능한 차년도 개선 과제와 대토론회 발제 질문을 작성하세요.',
-    jsonSchema: nextYearPlanJsonSchema,
-    zodSchema: nextYearPlanZodSchema,
+    jsonSchema,
+    zodSchema,
     thinkingLevel: 'medium',
+    signal: params.signal,
   });
 }
 
+function guessOwnerDepartment(domain: EvalDomain): string {
+  if (/수업|교과|학점제|개별화|IEP/.test(domain)) return '교무기획부·교육과정연구부';
+  if (/자유학기|진로|진학|직업/.test(domain)) return '진로진학상담부';
+  if (/생활|인성|자치|정서/.test(domain)) return '생활인성안전부';
+  if (/체험|행사|창체|동아리/.test(domain)) return '창의적체험활동부';
+  if (/방과후|돌봄|늘봄/.test(domain)) return '방과후·늘봄운영부';
+  if (/급식|시설|안전|보건|통학/.test(domain)) return '행정실·보건급식부';
+  if (/소통|행정|보호자/.test(domain)) return '교무기획부·교육정보부';
+  return '교육과정기획위원회';
+}
+
 /**
- * Deterministic local synthesis mode (used when the user wants to preview the full 4-tab
- * workflow and HWPX export before entering a Gemini API key).
+ * Deterministic local synthesis mode (supports custom school-level domains & bidirectional gaps).
  */
 export function runLocalDemoSynthesis(params: {
   schoolProfile: SchoolProfile;
   quantSummary: QuantSummary;
   openEndedItems: OpenEndedItem[];
   departmentDocs: DepartmentReflectionDoc[];
+  activeDomains?: string[];
 }): CurriculumEvalReport {
   const { schoolProfile, quantSummary, openEndedItems, departmentDocs } = params;
+  const activeDomains = normalizeDomainList(
+    params.activeDomains ?? schoolProfile.customDomains ?? [...DEFAULT_EVAL_DOMAINS],
+  );
 
-  // Rule-based classification for offline preview
   const classifyItem = (item: OpenEndedItem): OpenEndedClassification => {
     const t = item.redactedText;
-    let topic: EvalDomain = '기타';
+    const topic = guessEvalDomain(t, activeDomains);
     let subKeyword = '전반적 의견';
 
-    if (/수행평가|시험|수업|과제|질문|토론|탐구|디지털|성취/.test(t)) {
-      topic = '수업·평가';
-      subKeyword = /수행평가|몰림|집중|일정/.test(t)
-        ? '수행평가 일정 집중'
-        : /수업|토론|참여/.test(t)
-          ? '학생 참여형 수업'
-          : '수업·평가 운영';
-    } else if (/화장실|급식|시설|청결|냄새|냉난방|안전|운동장|교실/.test(t)) {
-      topic = '급식·시설·안전';
-      subKeyword = /화장실|청결|냄새/.test(t)
-        ? '화장실 청결·환기'
-        : /급식|식단|잔반/.test(t)
-          ? '급식 메뉴·만족도'
-          : '시설·안전 환경';
-    } else if (/알림장|가정통신문|소통|상담|안내|문자|연락|행정|앱/.test(t)) {
-      topic = '가정소통·행정';
-      subKeyword = /알림장|안내|기한|촉박/.test(t)
-        ? '가정 안내 시점·소통'
-        : /상담|피드백/.test(t)
-          ? '학부모 상담 소통'
-          : '가정소통 체계';
-    } else if (/체험|현장학습|수학여행|축제|운동회|동아리|행사|진로/.test(t)) {
-      topic = '체험학습·행사';
-      subKeyword = /현장|체험|진로/.test(t) ? '체험·진로 프로그램 확대' : '학교 행사 운영';
-    } else if (/방과후|돌봄|늘봄|특기/.test(t)) {
-      topic = '방과후·돌봄';
-      subKeyword = '방과후·돌봄 강좌 다양화';
-    } else if (/생활|친구|존중|폭력|상담|인성|자치|규칙/.test(t)) {
-      topic = '생활지도·인성';
-      subKeyword = /폭력|갈등|교우/.test(t) ? '교우관계·생활지도' : '인성·학생자치';
-    }
+    if (/수행평가|몰림|집중|일정/.test(t)) subKeyword = '수행평가 일정 집중';
+    else if (/수업|토론|참여|학점제|IEP/.test(t)) subKeyword = '학생 참여형 수업';
+    else if (/화장실|청결|냄새/.test(t)) subKeyword = '화장실 청결·환기';
+    else if (/급식|식단|잔반/.test(t)) subKeyword = '급식 메뉴·만족도';
+    else if (/알림장|안내|기한|촉박/.test(t)) subKeyword = '가정 안내 시점·소통';
+    else if (/상담|피드백/.test(t)) subKeyword = '학부모 상담 소통';
+    else if (/체험|현장|진로|진학|동아리/.test(t)) subKeyword = '체험·진로 프로그램 확대';
+    else if (/방과후|돌봄|늘봄|정원|추첨/.test(t)) subKeyword = '방과후·돌봄 강좌 다양화';
+    else if (/폭력|갈등|교우|자치|건의함/.test(t)) subKeyword = '학생자치·생활지도';
+    else if (/냉난방|환기|시설|안전/.test(t)) subKeyword = '시설·안전 환경 점검';
 
     let sentiment: SentimentType = 'NEUTRAL';
-    if (/감사|좋았|만족|친절|유익|재미|최고|응원|훌륭/.test(t) && !/아쉽|불편|개선|부족|힘들|몰려/.test(t)) {
+    if (
+      /감사|좋았|만족|친절|유익|재미|최고|응원|훌륭/.test(t) &&
+      !/아쉽|불편|개선|부족|힘들|몰려/.test(t)
+    ) {
       sentiment = 'POSITIVE';
     } else if (/힘들|불편|냄새|더럽|부족|촉박|몰려|과다|불만|스트레스|위험|낙후/.test(t)) {
       sentiment = 'CONCERN';
@@ -293,22 +347,20 @@ export function runLocalDemoSynthesis(params: {
   };
 
   const openEndedClassifications = openEndedItems.map(classifyItem);
-  const topicClusters = aggregateTopicClusters(openEndedClassifications);
+  const topicClusters = aggregateTopicClusters(openEndedClassifications, activeDomains);
 
-  const sortedByGap = [...quantSummary.domainScores].sort((a, b) => b.gapMax - a.gapMax);
+  const sortedByGap = [...quantSummary.domainScores].sort((a, b) => {
+    const scoreA = Math.max(a.gapMax, Math.abs(a.gapMin));
+    const scoreB = Math.max(b.gapMax, Math.abs(b.gapMin));
+    return scoreB - scoreA;
+  });
   const topDomains = sortedByGap.slice(0, Math.min(4, sortedByGap.length));
 
   const findDeptContext = (domain: EvalDomain): string => {
-    const keywordMap: Record<EvalDomain, RegExp> = {
-      '수업·평가': /수행평가|교무|연구|수업|평가|교과/,
-      '생활지도·인성': /생활|인성|상담|자치|폭력/,
-      '체험학습·행사': /체험|창체|동아리|행사|진로/,
-      '방과후·돌봄': /방과후|돌봄|늘봄/,
-      '급식·시설·안전': /시설|화장실|급식|안전|행정/,
-      '가정소통·행정': /소통|가정통신문|알림장|홍보|학부모|행정/,
-      기타: /./,
-    };
-    const matched = departmentDocs.find((d) => keywordMap[domain].test(d.redactedText));
+    const tokens = domain.split(/[·/\s()]+/).filter((t) => t.length >= 2);
+    const matched = departmentDocs.find((d) =>
+      tokens.some((tok) => d.redactedText.includes(tok) || d.departmentName.includes(tok)),
+    );
     if (matched) {
       const firstLine =
         matched.redactedText
@@ -322,7 +374,7 @@ export function runLocalDemoSynthesis(params: {
   const blindSpots: BlindSpotInsight[] = topDomains.map((d) => {
     const cluster = topicClusters.find((c) => c.topic === d.domain);
     const voices = cluster?.sampleQuotes
-      .filter((q) => q.group !== 'TEACHER')
+      .filter((q) => (d.isTeacherBurnoutGap ? q.group === 'TEACHER' : q.group !== 'TEACHER'))
       .slice(0, 2)
       .map((q) => `[${RESPONDENT_GROUP_LABELS[q.group]}] ${q.text}`) ?? [
       '구체적 개선 요청 의견이 다수 접수됨.',
@@ -332,23 +384,39 @@ export function runLocalDemoSynthesis(params: {
     const sScore = d.student?.mean;
     const pScore = d.parent?.mean;
     const gapText = [
-      d.gapTeacherStudent !== null ? `교사-학생 격차 ${d.gapTeacherStudent > 0 ? '+' : ''}${d.gapTeacherStudent}점` : null,
-      d.gapTeacherParent !== null ? `교사-학부모 격차 ${d.gapTeacherParent > 0 ? '+' : ''}${d.gapTeacherParent}점` : null,
+      d.gapTeacherStudent !== null
+        ? `교사-학생 격차 ${d.gapTeacherStudent > 0 ? '+' : ''}${d.gapTeacherStudent}점`
+        : null,
+      d.gapTeacherParent !== null
+        ? `교사-학부모 격차 ${d.gapTeacherParent > 0 ? '+' : ''}${d.gapTeacherParent}점`
+        : null,
     ]
       .filter(Boolean)
       .join(', ');
 
     const topKw = cluster?.topKeywords[0]?.keyword ?? `${d.domain} 체감 격차`;
+    const isBurnout = d.isTeacherBurnoutGap && !d.isBlindSpot;
 
     return {
       domain: d.domain,
-      title: `${d.domain} — '${topKw}' 체감 온도 차(${d.isBlindSpot ? '인식 괴리 경고' : '중점 점검'})`,
-      gapDescription: `교직원 평가(${tScore}점) 대비 학생(${sScore ?? '-'}점)·학부모(${pScore ?? '-'}점)의 현장 체감도가 낮게 나타남 (${gapText || '주체별 편차'}).`,
-      quantEvidence: `교직원 ${tScore}점 / 학생 ${sScore ?? '-'}점 / 학부모 ${pScore ?? '-'}점 (최대 Gap +${d.gapMax}점, 긍정률 ${d.overallPositiveRate}%)`,
-      studentParentVoice: voices,
+      title: isBurnout
+        ? `${d.domain} — 교직원 업무 부담·소진 신호(역방향 Gap ${d.gapMin}점)`
+        : `${d.domain} — '${topKw}' 체감 온도 차(${d.isBlindSpot ? '인식 괴리 경고' : '중점 점검'})`,
+      gapDescription: isBurnout
+        ? `학생(${sScore ?? '-'}점)·학부모(${pScore ?? '-'}점) 만족도는 높으나 교직원 평가(${tScore}점)가 크게 낮아 업무 과중 해소가 필요함 (${gapText}).`
+        : `교직원 평가(${tScore}점) 대비 학생(${sScore ?? '-'}점)·학부모(${pScore ?? '-'}점)의 현장 체감도가 낮게 나타남 (${gapText || '주체별 편차'}).`,
+      quantEvidence: `교직원 ${tScore}점 / 학생 ${sScore ?? '-'}점 / 학부모 ${pScore ?? '-'}점 (Gap ${isBurnout ? d.gapMin : `+${d.gapMax}`}점, 균등 긍정률 ${d.overallPositiveRate}%)`,
+      studentParentVoice: voices.length > 0 ? voices : ['구체적 개선 요청 의견이 다수 접수됨.'],
       departmentContext: findDeptContext(d.domain),
-      rootCause: `공급자(교직원) 중심의 절차 완료 기준과 수요자(학생·학부모)가 겪는 일상적 부담·시기 집중 간 괴리가 누적된 결과로 진단됨.`,
-      severity: d.gapMax >= 0.8 ? 'HIGH' : d.gapMax >= 0.5 ? 'MEDIUM' : 'LOW',
+      rootCause: isBurnout
+        ? `높은 수요자 만족도를 유지하기 위해 교직원에게 과도한 행정·준비 부담이 집중되고 있는 구조적 비효율이 원인으로 진단됨.`
+        : `공급자(교직원) 중심의 절차 완료 기준과 수요자(학생·학부모)가 겪는 일상적 부담·시기 집중 간 괴리가 누적된 결과로 진단됨.`,
+      severity:
+        Math.max(d.gapMax, Math.abs(d.gapMin)) >= 0.8
+          ? 'HIGH'
+          : Math.max(d.gapMax, Math.abs(d.gapMin)) >= 0.5
+            ? 'MEDIUM'
+            : 'LOW',
     };
   });
 
@@ -359,7 +427,7 @@ export function runLocalDemoSynthesis(params: {
   const swotAnalysis: SwotAnalysis = {
     strengths: [
       ...highestDomains.map(
-        (d) => `${d.domain} 영역 3주체 종합 만족도 우수 (${d.overallMean}점, 긍정률 ${d.overallPositiveRate}%)`,
+        (d) => `${d.domain} 영역 3주체 종합 만족도 우수 (${d.overallMean}점, 균등 긍정률 ${d.overallPositiveRate}%)`,
       ),
       `학생·학부모·교직원 총 ${quantSummary.totalRespondents}명의 높은 설문 참여율과 구체적 제안 확보`,
     ],
@@ -367,7 +435,10 @@ export function runLocalDemoSynthesis(params: {
       ...quantSummary.blindSpotDomains.slice(0, 3).map(
         (d) => `${d.domain} 영역 3주체 인식 괴리(최대 Gap +${d.gapMax}점) 및 현장 체감 불만 누적`,
       ),
-      ...(quantSummary.blindSpotDomains.length === 0
+      ...quantSummary.teacherBurnoutDomains.slice(0, 2).map(
+        (d) => `${d.domain} 영역 교직원 역방향 격차(${d.gapMin}점) — 업무 부담 경감 필요`,
+      ),
+      ...(quantSummary.blindSpotDomains.length === 0 && quantSummary.teacherBurnoutDomains.length === 0
         ? ['세부 영역별 수요자 체감 지표와 부서 반성 간 환류 체계 고도화 필요']
         : []),
     ],
@@ -383,45 +454,46 @@ export function runLocalDemoSynthesis(params: {
     ],
   };
 
-  const deptByDomain: Record<EvalDomain, string> = {
-    '수업·평가': '교무기획부·교육과정연구부',
-    '생활지도·인성': '생활인성안전부',
-    '체험학습·행사': '창의적체험활동부',
-    '방과후·돌봄': '방과후·돌봄운영부',
-    '급식·시설·안전': '행정실·보건급식부',
-    '가정소통·행정': '교무기획부·교육정보부',
-    기타: '교육과정기획위원회',
-  };
-
   const nextYearActionPlan: NextYearActionItem[] = topDomains.map((d, idx) => {
     const cluster = topicClusters.find((c) => c.topic === d.domain);
     const kw = cluster?.topKeywords[0]?.keyword ?? `${d.domain} 운영 개선`;
-    const targetScore = Math.min(4.8, Number(((d.student?.mean ?? d.parent?.mean ?? d.overallMean) + 0.6).toFixed(1)));
+    const targetScore = Math.min(
+      4.8,
+      Number(((d.student?.mean ?? d.parent?.mean ?? d.overallMean) + 0.6).toFixed(1)),
+    );
+    const owner = guessOwnerDepartment(d.domain);
 
     return {
       id: `ACT-${idx + 1}`,
-      priority: d.gapMax >= 0.8 ? 'P1' : d.gapMax >= 0.5 ? 'P2' : 'P3',
+      priority:
+        Math.max(d.gapMax, Math.abs(d.gapMin)) >= 0.8
+          ? 'P1'
+          : Math.max(d.gapMax, Math.abs(d.gapMin)) >= 0.5
+            ? 'P2'
+            : 'P3',
       domain: d.domain,
       currentIssue: `${d.domain} 영역 교직원(${d.teacher?.mean ?? '-'}점) 대비 학생(${d.student?.mean ?? '-'}점)·학부모(${d.parent?.mean ?? '-'}점) 체감 격차(+${d.gapMax}점) 및 '${kw}' 관련 주관식 의견 ${cluster?.totalMentions ?? 0}건 집중`,
       nextYearGoal: `${schoolProfile.nextAcademicYear}학년도 '${kw}' 구조 개선을 통해 학생·학부모 체감 만족도 ${targetScore}점 이상 달성 및 3주체 인식 격차 0.4점 미만 축소`,
       actionItems: [
-        d.domain === '수업·평가'
+        /수업|평가|교과/.test(d.domain)
           ? '학기 초 교과협의회 공동 수행평가 통합 캘린더 구축(주간 최대 2과목 상한제 적용)'
-          : d.domain === '급식·시설·안전'
+          : /급식|시설|안전/.test(d.domain)
             ? '학생자치회·행정실 합동 월 1회 화장실·시설 청결 및 급식 모니터링 점검표 운영'
-            : d.domain === '가정소통·행정'
+            : /소통|행정/.test(d.domain)
               ? '주요 학사·행사 가정통신문 최소 7일 전 사전 예고제 및 모바일 알림장 단일화'
               : `${d.domain} 영역 학생·학부모 사전 의견 수렴 및 반기별 중간 만족도 점검 실시`,
-        `${deptByDomain[d.domain]} 주관 개선 과제 추진 상황 학기말 교육과정 협의회 공유`,
+        `${owner} 주관 개선 과제 추진 상황 학기말 교육과정 협의회 공유`,
         '개선 전·후 체감 변화를 차년도 설문 동일 문항으로 추적 비교',
       ],
-      ownerDepartment: deptByDomain[d.domain],
-      budgetHint:
-        d.domain === '급식·시설·안전'
-          ? '학교기본운영비 시설유지·환경개선 항목 우선 편성(약 300만 원)'
-          : '추가 예산 미소요(학사일정·운영 절차 정비 및 기존 부서 운영비 활용)',
-      timeline: idx === 0 ? `${schoolProfile.nextAcademicYear}. 2월 교육과정 워크숍 확정 ~ 1학기 즉시 적용` : `${schoolProfile.nextAcademicYear}. 3월 ~ 12월 상시 운영`,
-      successMetric: `3주체 인식 격차(Gap) 0.4점 이하 & ${d.domain} 긍정 응답률 80% 이상`,
+      ownerDepartment: owner,
+      budgetHint: /급식|시설|안전/.test(d.domain)
+        ? '학교기본운영비 시설유지·환경개선 항목 우선 편성(약 300만 원)'
+        : '추가 예산 미소요(학사일정·운영 절차 정비 및 기존 부서 운영비 활용)',
+      timeline:
+        idx === 0
+          ? `${schoolProfile.nextAcademicYear}. 2월 교육과정 워크숍 확정 ~ 1학기 즉시 적용`
+          : `${schoolProfile.nextAcademicYear}. 3월 ~ 12월 상시 운영`,
+      successMetric: `3주체 인식 격차(Gap) 0.4점 이하 & ${d.domain} 균등 긍정률 80% 이상`,
     };
   });
 
@@ -451,6 +523,7 @@ export function runLocalDemoSynthesis(params: {
     createdAt: new Date().toISOString(),
     sourceMode: 'LOCAL_DEMO',
     schoolProfile,
+    activeDomains,
     quantSummary,
     openEndedClassifications,
     topicClusters,
@@ -460,5 +533,7 @@ export function runLocalDemoSynthesis(params: {
     nextYearActionPlan,
     workshopDiscussionPrompts,
     departmentDocNames: departmentDocs.map((d) => `${d.departmentName} (${d.fileName})`),
+    codeExecutionNotes:
+      '[로컬 결정론적 검산 완료] 3주체 균등 가중 평균·긍정률 및 양방향 Gap(교사-학생, 교사-학부모)을 클라이언트에서 100% 결정론적으로 산출했습니다. Gemini 실분석 실행 시 Python code_execution 로그가 이곳에 기록됩니다.',
   };
 }

@@ -18,8 +18,10 @@
     "jszip": "^3.10.1",
     "lucide-react": "^0.511.0",
     "papaparse": "^5.5.3",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "xlsx": "^0.18.5",
     "zod": "^3.25.0"
   },
   "devDependencies": {

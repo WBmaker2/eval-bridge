@@ -6,7 +6,7 @@ import type {
   PiiRedactionResult,
 } from '../../types/evalBridge';
 
-// Common Korean surnames to avoid false positives on ordinary nouns before "선생님" (e.g., "담임 선생님", "영어 선생님")
+// Common Korean surnames to avoid false positives on ordinary nouns before "선생님"
 const KOREAN_SURNAMES =
   '김이박최정강조윤장임한오서신권황안송류전홍고문양손배조백허유남심노정하곽성차주우구신임나전민유진지엄채원천방공강현함변염양변여추노도소신석선설마길주연방위표명기반왕금옥육인맹제모장남탁국여진어은편구용';
 
@@ -36,6 +36,7 @@ const NON_NAME_WORDS = new Set([
   '전담',
   '방과후',
   '돌봄',
+  '늘봄',
   '원어민',
   '교장',
   '교감',
@@ -62,19 +63,48 @@ function escapeRegex(value: string): string {
 
 export interface RedactOptions {
   staffNames?: string[];
+  customBlocklist?: string[];
+  allowlist?: string[];
+}
+
+export function parseKeywordList(raw: string): string[] {
+  return raw
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
 }
 
 /**
  * Redacts PII (phone numbers, emails, RRN/ID numbers, class/student numbers,
- * registered staff names, and Korean name patterns next to school titles)
+ * registered staff names, custom blocklist terms, and Korean name patterns next to school titles)
  * strictly on the client before any data leaves the browser.
+ * Supports allowlist tokens to prevent false-positive masking on school program names.
  */
 export function redactPiiText(input: string, options: RedactOptions = {}): PiiRedactionResult {
   if (!input) {
     return { redactedText: '', matches: [], maskedCount: 0 };
   }
 
+  // Temporarily protect allowlisted phrases using unique placeholders
+  const cleanedAllow = (options.allowlist ?? [])
+    .map((n) => n.trim())
+    .filter((n) => n.length >= 2)
+    .sort((a, b) => b.length - a.length);
+
+  const allowPlaceholders: Array<{ token: string; original: string }> = [];
   let text = input;
+
+  if (cleanedAllow.length > 0) {
+    cleanedAllow.forEach((phrase, idx) => {
+      const re = new RegExp(escapeRegex(phrase), 'g');
+      if (re.test(text)) {
+        const token = `\uE000ALLOW_${idx}\uE001`;
+        allowPlaceholders.push({ token, original: phrase });
+        text = text.replace(re, token);
+      }
+    });
+  }
+
   const matches: PiiMatchDetail[] = [];
 
   const applyReplace = (
@@ -83,6 +113,9 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     replacer: (match: string, ...args: string[]) => string | null,
   ) => {
     text = text.replace(regex, (fullMatch, ...args) => {
+      if (fullMatch.includes('\uE000ALLOW_')) {
+        return fullMatch;
+      }
       const replacement = replacer(fullMatch, ...args);
       if (replacement === null || replacement === fullMatch) {
         return fullMatch;
@@ -103,6 +136,17 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     applyReplace(staffRegex, 'STAFF_NAME', () => '[실명 비식별]');
   }
 
+  // 1b. Custom blocklist terms (e.g., academy names, nicknames, apartment/location identifiers)
+  const cleanedBlock = (options.customBlocklist ?? [])
+    .map((n) => n.trim())
+    .filter((n) => n.length >= 2)
+    .sort((a, b) => b.length - a.length);
+
+  if (cleanedBlock.length > 0) {
+    const blockRegex = new RegExp(cleanedBlock.map(escapeRegex).join('|'), 'g');
+    applyReplace(blockRegex, 'CUSTOM_BLOCK', () => '[민감어 비식별]');
+  }
+
   // 2. Korean resident registration / long personal ID patterns
   applyReplace(/\b\d{6}[-\s]?\d{7}\b/g, 'ID_NUMBER', () => '[식별번호 비식별]');
 
@@ -121,7 +165,6 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
   );
 
   // 5. Grade / Class / Student number combinations
-  // e.g. "3학년 2반 15번", "3학년 2반", "2반 11번", "3-2반", "3-2 15번"
   applyReplace(
     /\d{1,2}\s*학년\s*\d{1,2}\s*반(?:\s*\d{1,2}\s*번)?/g,
     'CLASS_INFO',
@@ -139,7 +182,6 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
   );
 
   // 6. Korean person names paired with school roles/titles
-  // e.g., "김철수 담임선생님", "이영희 선생님", "박민수 교사", "최유진 학생", "홍길동 군", "김OO 쌤"
   const surnameClass = `[${KOREAN_SURNAMES}]`;
   const titlePattern =
     '(?:담임\\s*선생님|담임\\s*교사|담임\\s*쌤|선생님|교사|부장님|부장|교장님|교감님|쌤|학생|어린이|군|양|어머니|아버지|학부모님?)';
@@ -152,7 +194,6 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     if (NON_NAME_WORDS.has(namePart)) {
       return null;
     }
-    // Avoid masking words like "학년" or "학생" if matched accidentally
     if (/(?:학년|반장|부반장|회장|교육|수업|평가|급식|학교|교실|운동|체험)$/.test(namePart)) {
       return null;
     }
@@ -170,6 +211,11 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     }
     return `${titlePart}${spacePart}[실명 비식별]`;
   });
+
+  // Restore allowlisted phrases
+  for (const entry of allowPlaceholders) {
+    text = text.split(entry.token).join(entry.original);
+  }
 
   return {
     redactedText: text,
@@ -189,6 +235,7 @@ export function auditAndRedactOpenEnded(
     CLASS_INFO: 0,
     STAFF_NAME: 0,
     NAME_PATTERN: 0,
+    CUSTOM_BLOCK: 0,
   };
 
   const samples: PiiAuditSummary['samples'] = [];
@@ -205,15 +252,14 @@ export function auditAndRedactOpenEnded(
         byCategory[m.category] += 1;
         cats.add(m.category);
       }
-      if (samples.length < 15) {
-        samples.push({
-          id: item.id,
-          group: item.group,
-          before: item.rawText,
-          after: res.redactedText,
-          categories: [...cats],
-        });
-      }
+      // Collect all masked entries (no hard 15-item cap) so teachers can audit 100% of redactions
+      samples.push({
+        id: item.id,
+        group: item.group,
+        before: item.rawText,
+        after: res.redactedText,
+        categories: [...cats],
+      });
     }
     return {
       ...item,
