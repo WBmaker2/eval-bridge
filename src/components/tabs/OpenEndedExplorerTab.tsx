@@ -1,5 +1,17 @@
 import { useMemo, useState } from 'react';
-import { Check, Edit3, FileSpreadsheet, Filter, MessageSquareQuote, Search, Tag } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Edit3,
+  FileSpreadsheet,
+  Filter,
+  GitMerge,
+  MessageSquareQuote,
+  RefreshCw,
+  Search,
+  Tag,
+} from 'lucide-react';
 import {
   DEFAULT_EVAL_DOMAINS,
   normalizeDomainList,
@@ -11,12 +23,20 @@ import {
   type RespondentGroup,
   type SentimentType,
 } from '../../types/evalBridge';
-import { buildOpenEndedClassificationCsv } from '../../services/stats/topicAggregator';
+import {
+  buildOpenEndedClassificationCsv,
+  mergeOpenEndedKeywords,
+} from '../../services/stats/topicAggregator';
 
 interface OpenEndedExplorerTabProps {
   report: CurriculumEvalReport;
   onUpdateClassifications?: (next: OpenEndedClassification[]) => void;
+  onRerunFromStage2?: () => Promise<void>;
+  canRerunAi?: boolean;
+  isRunning?: boolean;
 }
+
+const PAGE_SIZE = 40;
 
 const SENTIMENT_BADGE: Record<SentimentType, string> = {
   POSITIVE: 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -34,6 +54,9 @@ const GROUP_BADGE: Record<RespondentGroup, string> = {
 export function OpenEndedExplorerTab({
   report,
   onUpdateClassifications,
+  onRerunFromStage2,
+  canRerunAi = false,
+  isRunning = false,
 }: OpenEndedExplorerTabProps) {
   const { topicClusters, openEndedClassifications } = report;
   const activeDomains = useMemo(
@@ -50,6 +73,19 @@ export function OpenEndedExplorerTab({
   const [onlyRepresentative, setOnlyRepresentative] = useState(false);
   const [query, setQuery] = useState('');
   const [correctionMode, setCorrectionMode] = useState(false);
+  const [page, setPage] = useState(0);
+  const [showKeywordMerger, setShowKeywordMerger] = useState(false);
+  const [selectedKeywordsToMerge, setSelectedKeywordsToMerge] = useState<string[]>([]);
+  const [mergeTargetKeyword, setMergeTargetKeyword] = useState('');
+
+  const allTopKeywords = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of openEndedClassifications) {
+      const k = c.subKeyword.trim();
+      if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 30);
+  }, [openEndedClassifications]);
 
   const maxTopicMentions = Math.max(1, ...topicClusters.map((c) => c.totalMentions));
 
@@ -103,6 +139,20 @@ export function OpenEndedExplorerTab({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const handleApplyKeywordMerge = () => {
+    if (!onUpdateClassifications || selectedKeywordsToMerge.length < 2) return;
+    const target = mergeTargetKeyword.trim() || selectedKeywordsToMerge[0];
+    onUpdateClassifications(
+      mergeOpenEndedKeywords(openEndedClassifications, selectedKeywordsToMerge, target),
+    );
+    setSelectedKeywordsToMerge([]);
+    setMergeTargetKeyword('');
+  };
+
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages - 1);
+  const pagedItems = filteredItems.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
   return (
     <div className="space-y-6">
       {/* Topic Clusters Overview */}
@@ -113,22 +163,48 @@ export function OpenEndedExplorerTab({
               토픽별 주관식 언급 빈도 및 3주체·감성 분포 (총 {openEndedClassifications.length}건)
             </h3>
             <p className="text-xs text-slate-500">
-              토픽 카드를 클릭해 필터링하거나, 수동 교정 모드로 AI 오분류를 즉시 바로잡으면 집계와 HWPX가 실시간 반영됩니다.
+              토픽 카드를 클릭해 필터링하거나, 수동 교정·유사 키워드 병합 후 Stage 2·3만 부분 재분석할 수 있습니다.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {onUpdateClassifications && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setCorrectionMode((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                    correctionMode
+                      ? 'bg-[#1B365D] text-white border-[#1B365D]'
+                      : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                  }`}
+                >
+                  {correctionMode ? <Check className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
+                  <span>{correctionMode ? '분류 교정 완료' : '오분류 수동 교정'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowKeywordMerger((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                    showKeywordMerger
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-white text-indigo-700 border-indigo-200 hover:bg-indigo-50'
+                  }`}
+                >
+                  <GitMerge className="w-3.5 h-3.5" />
+                  <span>키워드 병합</span>
+                </button>
+              </>
+            )}
+            {onRerunFromStage2 && canRerunAi && (
               <button
                 type="button"
-                onClick={() => setCorrectionMode((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                  correctionMode
-                    ? 'bg-[#1B365D] text-white border-[#1B365D]'
-                    : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
-                }`}
+                disabled={isRunning}
+                onClick={() => void onRerunFromStage2()}
+                title="Stage 1 배치 군집화를 다시 돌리지 않고, 교정된 주관식 집계로 Stage 2(삼각검증)와 Stage 3(개선과제)만 빠르게 재실행합니다."
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[#1B365D] text-white hover:bg-[#142947] disabled:opacity-50 transition-colors cursor-pointer"
               >
-                {correctionMode ? <Check className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
-                <span>{correctionMode ? '분류 교정 완료' : '오분류 수동 교정'}</span>
+                <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? 'animate-spin' : ''}`} />
+                <span>{isRunning ? '재분석 중...' : '교정 반영 → Stage 2·3 재분석'}</span>
               </button>
             )}
             <button
@@ -138,10 +214,60 @@ export function OpenEndedExplorerTab({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 transition-colors cursor-pointer"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>주관식 분류 CSV ({filteredItems.length}건)</span>
+              <span>주관식 CSV ({filteredItems.length}건)</span>
             </button>
           </div>
         </div>
+
+        {/* Keyword Merger Tool */}
+        {showKeywordMerger && onUpdateClassifications && (
+          <div className="rounded-xl bg-indigo-50/70 border border-indigo-200 p-4 space-y-3">
+            <div className="text-xs font-bold text-indigo-900">
+              유사 키워드 병합 (합칠 키워드 2개 이상 선택 → 대표 키워드명 입력 후 병합)
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {allTopKeywords.map(([kw, cnt]) => {
+                const picked = selectedKeywordsToMerge.includes(kw);
+                return (
+                  <button
+                    key={kw}
+                    type="button"
+                    onClick={() => {
+                      setSelectedKeywordsToMerge((prev) =>
+                        picked ? prev.filter((k) => k !== kw) : [...prev, kw],
+                      );
+                      if (!picked && !mergeTargetKeyword) setMergeTargetKeyword(kw);
+                    }}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                      picked
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-100/60'
+                    }`}
+                  >
+                    {kw} ({cnt})
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={mergeTargetKeyword}
+                onChange={(e) => setMergeTargetKeyword(e.target.value)}
+                placeholder="통합할 대표 키워드명 (예: 화장실 청결·환기)"
+                className="flex-1 min-w-[200px] rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs"
+              />
+              <button
+                type="button"
+                disabled={selectedKeywordsToMerge.length < 2}
+                onClick={handleApplyKeywordMerge}
+                className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-40 cursor-pointer"
+              >
+                선택 {selectedKeywordsToMerge.length}개 키워드 하나로 병합
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
           {topicClusters.map((cluster) => {
@@ -327,8 +453,8 @@ export function OpenEndedExplorerTab({
             조건에 맞는 주관식 응답이 없습니다.
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[540px] overflow-y-auto pr-1">
-            {filteredItems.slice(0, 120).map((item) => (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[560px] overflow-y-auto pr-1">
+            {pagedItems.map((item) => (
               <article
                 key={item.id}
                 className="rounded-xl border border-slate-200/90 p-3.5 bg-slate-50/40 hover:bg-white transition-colors space-y-2"
@@ -435,10 +561,36 @@ export function OpenEndedExplorerTab({
             ))}
           </div>
         )}
-        {filteredItems.length > 120 && (
-          <p className="text-[11px] text-center text-slate-400">
-            화면 성능을 위해 상위 120건만 표시합니다. 전체 {filteredItems.length}건은 CSV로 다운로드해 확인하세요.
-          </p>
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs text-slate-600">
+            <span className="tabular-nums">
+              전체 {filteredItems.length}건 중 {safePage * PAGE_SIZE + 1}~
+              {Math.min((safePage + 1) * PAGE_SIZE, filteredItems.length)}건 표시 (전체 응답 탐색·교정 가능)
+            </span>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safePage <= 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                이전
+              </button>
+              <span className="px-2 font-bold tabular-nums">
+                {safePage + 1} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages - 1}
+                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+              >
+                다음
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
         )}
       </section>
     </div>

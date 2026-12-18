@@ -19,6 +19,7 @@ import {
   buildTableXml,
   type TableCellSpec,
 } from './templates/owpmlHelpers';
+import { buildParentNoticeSectionXml } from './templates/parentNoticeSectionXml';
 import { buildReportSectionXml } from './templates/reportSectionXml';
 import { buildWorkshopSectionXml } from './templates/workshopSectionXml';
 
@@ -108,7 +109,7 @@ export async function buildWorkshopHandoutHwpxBytes(
   format: HwpxReportFormat = 'MODERN',
 ): Promise<Uint8Array> {
   const title = `${report.schoolProfile.nextAcademicYear}학년도_${report.schoolProfile.schoolName}_교직원대토론회_발제지`;
-  const section0Xml = buildWorkshopSectionXml(report);
+  const section0Xml = buildWorkshopSectionXml(report, format);
   const previewText = `${title}\n인식 괴리 TOP 3 및 분임 토의 질문`;
   return packageHwpxZip({ title, section0Xml, previewText, format });
 }
@@ -118,6 +119,24 @@ export async function buildWorkshopHandoutHwpxBlob(
   format: HwpxReportFormat = 'MODERN',
 ): Promise<Blob> {
   const bytes = await buildWorkshopHandoutHwpxBytes(report, format);
+  return new Blob([bytes.buffer as ArrayBuffer], { type: MIMETYPE_CONTENT });
+}
+
+export async function buildParentNoticeHwpxBytes(
+  report: CurriculumEvalReport,
+  format: HwpxReportFormat = 'OFFICIAL',
+): Promise<Uint8Array> {
+  const title = `${report.schoolProfile.academicYear}학년도_${report.schoolProfile.schoolName}_평가결과안내_가정통신문`;
+  const section0Xml = buildParentNoticeSectionXml(report, format);
+  const previewText = `${title}\nYou Said, We Did 학부모 환류 안내`;
+  return packageHwpxZip({ title, section0Xml, previewText, format });
+}
+
+export async function buildParentNoticeHwpxBlob(
+  report: CurriculumEvalReport,
+  format: HwpxReportFormat = 'OFFICIAL',
+): Promise<Blob> {
+  const bytes = await buildParentNoticeHwpxBytes(report, format);
   return new Blob([bytes.buffer as ArrayBuffer], { type: MIMETYPE_CONTENT });
 }
 

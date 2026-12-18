@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import {
+  type CurriculumEvalReport,
   type DepartmentReflectionDoc,
   type EvalDomain,
   type OpenEndedItem,
@@ -10,7 +11,6 @@ import {
 } from '../types/evalBridge';
 import {
   auditAndRedactOpenEnded,
-  redactPiiText,
   type RedactOptions,
 } from '../services/parsers/piiRedactor';
 import { computeQuantSummary } from '../services/stats/likertStats';
@@ -29,13 +29,27 @@ export function useSurveyStats(
   previousYearBaseline: Partial<Record<EvalDomain, number>>,
   activeDomains: string[],
   departmentDocs: DepartmentReflectionDoc[] = [],
+  options: {
+    kAnonymityThreshold?: number;
+    yoyReferenceReport?: CurriculumEvalReport | null;
+  } = {},
 ): UseSurveyStatsResult {
+  const { kAnonymityThreshold = 5, yoyReferenceReport = null } = options;
+
   const quantSummary = useMemo(
-    () => computeQuantSummary(datasets, previousYearBaseline, activeDomains),
-    [datasets, previousYearBaseline, activeDomains],
+    () =>
+      computeQuantSummary(datasets, previousYearBaseline, activeDomains, {
+        kAnonymityThreshold,
+        yoyReferenceReport,
+      }),
+    [datasets, previousYearBaseline, activeDomains, kAnonymityThreshold, yoyReferenceReport],
   );
 
-  const { items: openEndedItems, summary: piiAuditSummary } = useMemo(() => {
+  const {
+    items: openEndedItems,
+    redactedDepartmentDocs,
+    summary: piiAuditSummary,
+  } = useMemo(() => {
     const rawItems: Array<{
       id: string;
       group: RespondentGroup;
@@ -64,23 +78,8 @@ export function useSurveyStats(
       }
     }
 
-    return auditAndRedactOpenEnded(rawItems, redactOptions);
-  }, [datasets, redactOptions]);
-
-  // Dynamically re-redact all uploaded department docs whenever staff roster / blocklist / allowlist changes
-  const redactedDepartmentDocs = useMemo(() => {
-    return departmentDocs.map((doc) => {
-      if (doc.fileType === 'pdf' && doc.pdfMode === 'SCANNED_MULTIMODAL') {
-        return doc;
-      }
-      const res = redactPiiText(doc.rawText, redactOptions);
-      return {
-        ...doc,
-        redactedText: res.redactedText,
-        maskedCount: res.maskedCount,
-      };
-    });
-  }, [departmentDocs, redactOptions]);
+    return auditAndRedactOpenEnded(rawItems, redactOptions, departmentDocs);
+  }, [datasets, redactOptions, departmentDocs]);
 
   const hasAnySurveyData = quantSummary.totalRespondents > 0;
 

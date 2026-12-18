@@ -1,5 +1,7 @@
 import type {
+  DepartmentReflectionDoc,
   OpenEndedItem,
+  PiiAuditSample,
   PiiAuditSummary,
   PiiCategory,
   PiiMatchDetail,
@@ -164,7 +166,7 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     () => '[이메일 비식별]',
   );
 
-  // 5. Grade / Class / Student number combinations
+  // 5. Grade / Class / Student number combinations (including shorthand "3-2 담임", "2-5 학생")
   applyReplace(
     /\d{1,2}\s*학년\s*\d{1,2}\s*반(?:\s*\d{1,2}\s*번)?/g,
     'CLASS_INFO',
@@ -180,13 +182,30 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     'CLASS_INFO',
     () => '[학급정보 비식별]',
   );
+  applyReplace(
+    /(?<!\d)([1-6]\s*-\s*\d{1,2})(\s*)(?=담임|선생님|교사|쌤|학생|교실|어머니|학부모)/g,
+    'CLASS_INFO',
+    (_full, _cls, sp) => `[학급정보 비식별]${sp}`,
+  );
 
-  // 6. Korean person names paired with school roles/titles
+  // 5b. SNS / KakaoTalk / Instagram handles
+  applyReplace(
+    /(?:카톡|카카오톡|인스타|인스타그램|아이디|ID)\s*[:：]?\s*@?[a-zA-Z0-9._-]{3,24}/gi,
+    'SNS_HANDLE',
+    () => '[SNS/ID 비식별]',
+  );
+  applyReplace(
+    /(?<![a-zA-Z0-9._%+-])@[a-zA-Z0-9._-]{3,24}\b/g,
+    'SNS_HANDLE',
+    () => '[SNS/ID 비식별]',
+  );
+
+  // 6. Korean person names paired with school roles/titles (including masked forms like 김ㅇㅇ, 박○○, 이**)
   const surnameClass = `[${KOREAN_SURNAMES}]`;
   const titlePattern =
     '(?:담임\\s*선생님|담임\\s*교사|담임\\s*쌤|선생님|교사|부장님|부장|교장님|교감님|쌤|학생|어린이|군|양|어머니|아버지|학부모님?)';
   const nameWithTitleRegex = new RegExp(
-    `(${surnameClass}[가-힣○●O0*]{1,3})(\\s*)(${titlePattern})`,
+    `(${surnameClass}[가-힣○●O0*ㅇㄱ-ㅎ]{1,3})(\\s*)(${titlePattern})`,
     'g',
   );
 
@@ -200,9 +219,18 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
     return `[실명 비식별]${spacePart}${titlePart}`;
   });
 
+  // 6b. Hangul initial-consonant 3-char names next to school titles (e.g., "ㄱㅊㅅ 선생님", "ㄱㅊㅅ 학생")
+  const chosungWithTitleRegex = new RegExp(
+    `([ㄱ-ㅎ]{2,3})(\\s*)(${titlePattern})`,
+    'g',
+  );
+  applyReplace(chosungWithTitleRegex, 'NAME_PATTERN', (_full, _initials, spacePart, titlePart) => {
+    return `[실명 비식별]${spacePart}${titlePart}`;
+  });
+
   // 7. Role followed by Korean 3-char name: "담임 김철수", "교사 이영희", "학생 박민수"
   const titleThenNameRegex = new RegExp(
-    `(담임(?:선생님|교사)?|선생님|교사|학생)(\\s+)(${surnameClass}[가-힣]{2})(?![가-힣])`,
+    `(담임(?:선생님|교사)?|선생님|교사|학생)(\\s+)(${surnameClass}[가-힣○●O0*ㅇ]{2})(?![가-힣])`,
     'g',
   );
   applyReplace(titleThenNameRegex, 'NAME_PATTERN', (_full, titlePart, spacePart, namePart) => {
@@ -227,7 +255,12 @@ export function redactPiiText(input: string, options: RedactOptions = {}): PiiRe
 export function auditAndRedactOpenEnded(
   items: Array<{ id: string; group: OpenEndedItem['group']; columnName: string; rawText: string }>,
   options: RedactOptions = {},
-): { items: OpenEndedItem[]; summary: PiiAuditSummary } {
+  departmentDocs: DepartmentReflectionDoc[] = [],
+): {
+  items: OpenEndedItem[];
+  redactedDepartmentDocs: DepartmentReflectionDoc[];
+  summary: PiiAuditSummary;
+} {
   const byCategory: Record<PiiCategory, number> = {
     PHONE: 0,
     EMAIL: 0,
@@ -235,12 +268,14 @@ export function auditAndRedactOpenEnded(
     CLASS_INFO: 0,
     STAFF_NAME: 0,
     NAME_PATTERN: 0,
+    SNS_HANDLE: 0,
     CUSTOM_BLOCK: 0,
   };
 
-  const samples: PiiAuditSummary['samples'] = [];
+  const samples: PiiAuditSample[] = [];
   let responsesWithPii = 0;
   let totalMaskedTokens = 0;
+  let departmentMaskedTokens = 0;
 
   const redactedItems: OpenEndedItem[] = items.map((item) => {
     const res = redactPiiText(item.rawText, options);
@@ -252,10 +287,10 @@ export function auditAndRedactOpenEnded(
         byCategory[m.category] += 1;
         cats.add(m.category);
       }
-      // Collect all masked entries (no hard 15-item cap) so teachers can audit 100% of redactions
       samples.push({
         id: item.id,
         group: item.group,
+        sourceType: 'SURVEY',
         before: item.rawText,
         after: res.redactedText,
         categories: [...cats],
@@ -268,12 +303,53 @@ export function auditAndRedactOpenEnded(
     };
   });
 
+  // Dynamically redact and audit uploaded department reflection docs as well
+  const redactedDepartmentDocs: DepartmentReflectionDoc[] = departmentDocs.map((doc) => {
+    if (doc.fileType === 'pdf' && doc.pdfMode === 'SCANNED_MULTIMODAL') {
+      return doc;
+    }
+    const res = redactPiiText(doc.rawText, options);
+    if (res.maskedCount > 0) {
+      totalMaskedTokens += res.maskedCount;
+      departmentMaskedTokens += res.maskedCount;
+      const rawLines = doc.rawText.split('\n');
+      const redLines = res.redactedText.split('\n');
+      for (const m of res.matches) {
+        byCategory[m.category] += 1;
+      }
+      // Capture line-level before/after diffs from department docs for full Zero-PII transparency
+      rawLines.forEach((line, lineIdx) => {
+        const afterLine = redLines[lineIdx] ?? line;
+        if (line !== afterLine) {
+          const lineRes = redactPiiText(line, options);
+          samples.push({
+            id: `DOC-${doc.departmentName}-${lineIdx + 1}`,
+            group: 'TEACHER',
+            sourceType: 'DEPARTMENT_DOC',
+            sourceLabel: `${doc.departmentName} (${doc.fileName})`,
+            before: line.trim().slice(0, 220),
+            after: afterLine.trim().slice(0, 220),
+            categories: [...new Set(lineRes.matches.map((m) => m.category))],
+          });
+        }
+      });
+    }
+    return {
+      ...doc,
+      redactedText: res.redactedText,
+      maskedCount: res.maskedCount,
+    };
+  });
+
   return {
     items: redactedItems,
+    redactedDepartmentDocs,
     summary: {
       totalResponsesChecked: items.length,
       responsesWithPii,
       totalMaskedTokens,
+      departmentDocsChecked: departmentDocs.length,
+      departmentMaskedTokens,
       byCategory,
       samples,
     },

@@ -11,7 +11,12 @@ import {
 
 const METADATA_HEADER_PATTERNS = [
   /타임스탬프|timestamp|제출\s*시간|응답\s*일시|응답\s*시간|참여\s*일시/i,
-  /^(?:번호|no|id|순번|연번|응답자|학년|반|성별|소속|직위|직책|담당|구분)$/i,
+  /^(?:번호|no|id|순번|연번|응답자|반)$/i,
+];
+
+const SEGMENT_HEADER_PATTERNS = [
+  /^(?:학년|자녀\s*학년|학생\s*학년|소속|부서|직위|직책|담당|구분|교원\s*구분|성별|계열|학과)$/i,
+  /(?:자녀\s*학년|담당\s*구분|소속\s*부서|교직원\s*구분)/i,
 ];
 
 const OPEN_ENDED_HEADER_PATTERNS = [
@@ -209,12 +214,16 @@ function buildDatasetFromRawRows(params: {
   group: RespondentGroup;
   fileName: string;
   encoding: 'UTF-8' | 'EUC-KR' | 'XLSX';
+  sheetName?: string;
+  availableSheets?: string[];
   activeDomains?: string[];
 }): ParsedSurveyDataset {
-  const { headers, rawRows, group, fileName, encoding, activeDomains } = params;
+  const { headers, rawRows, group, fileName, encoding, sheetName, availableSheets, activeDomains } =
+    params;
 
   const columns: SurveyColumnMapping[] = headers.map((col) => {
     const nonEmpty: string[] = [];
+    const distinctValues = new Set<string>();
     const numericValues: number[] = [];
     let validLikertCount = 0;
     let totalLen = 0;
@@ -225,6 +234,7 @@ function buildDatasetFromRawRows(params: {
       const val = (row[col] ?? '').trim();
       if (!val) continue;
       nonEmpty.push(val);
+      distinctValues.add(val);
       totalLen += val.length;
       const parsedVal = normalizeLikertValue(val);
       if (parsedVal !== null) {
@@ -241,11 +251,19 @@ function buildDatasetFromRawRows(params: {
     const likertRatio = nonEmptyCount > 0 ? validLikertCount / nonEmptyCount : 0;
     const avgLen = nonEmptyCount > 0 ? totalLen / nonEmptyCount : 0;
     const isMetaHeader = METADATA_HEADER_PATTERNS.some((p) => p.test(col));
+    const isSegmentHeader = SEGMENT_HEADER_PATTERNS.some((p) => p.test(col));
     const isOpenHeader = OPEN_ENDED_HEADER_PATTERNS.some((p) => p.test(col));
 
     let kind: SurveyColumnMapping['kind'];
     if (isMetaHeader) {
       kind = 'METADATA';
+    } else if (
+      isSegmentHeader &&
+      distinctValues.size >= 2 &&
+      distinctValues.size <= 15 &&
+      avgLen < 16
+    ) {
+      kind = 'SEGMENT';
     } else if (likertRatio >= 0.7 && validLikertCount >= 1) {
       kind = 'LIKERT';
     } else if (isOpenHeader || (avgLen >= 10 && likertRatio < 0.3)) {
@@ -279,6 +297,8 @@ function buildDatasetFromRawRows(params: {
     group,
     fileName,
     encoding,
+    sheetName,
+    availableSheets,
     rowCount: rawRows.length,
     columns,
     rows: [],
@@ -321,21 +341,57 @@ export function parseSurveyCsvText(
 }
 
 /**
+ * Detects respondent group from an Excel sheet name for multi-sheet unified workbooks.
+ */
+export function detectGroupFromSheetName(sheetName: string): RespondentGroup | null {
+  const s = sheetName.trim();
+  if (/학생|student/i.test(s) && !/학부모/.test(s)) return 'STUDENT';
+  if (/학부모|보호자|parent/i.test(s)) return 'PARENT';
+  if (/교직원|교원|교사|선생|teacher|staff/i.test(s)) return 'TEACHER';
+  return null;
+}
+
+/**
+ * Inspects sheet names in an `.xlsx`/`.xls` file without full parsing.
+ */
+export async function listExcelSheetNames(buffer: ArrayBuffer): Promise<string[]> {
+  const XLSX = await import('xlsx');
+  const workbook = XLSX.read(buffer, { type: 'array', bookSheets: true });
+  return workbook.SheetNames ?? [];
+}
+
+/**
  * Lazily imports SheetJS (`xlsx`) to parse `.xlsx`/`.xls` survey exports from Eureka, NEIS, or Google Forms.
+ * Supports explicit `targetSheetName`, skips summary-only sheets if an obvious raw-response sheet exists,
+ * and returns `availableSheets` so the user can switch sheets in the UI.
  */
 export async function parseSurveyExcelBytes(
   buffer: ArrayBuffer,
   group: RespondentGroup,
   fileName: string,
   activeDomains?: string[],
+  targetSheetName?: string,
 ): Promise<ParsedSurveyDataset> {
   const XLSX = await import('xlsx');
   const workbook = XLSX.read(buffer, { type: 'array' });
-  const firstSheetName = workbook.SheetNames[0];
-  if (!firstSheetName) {
+  const sheetNames = workbook.SheetNames ?? [];
+  if (sheetNames.length === 0) {
     throw new Error('엑셀 파일에 유효한 시트가 없습니다.');
   }
-  const sheet = workbook.Sheets[firstSheetName];
+
+  let selectedSheetName = targetSheetName && sheetNames.includes(targetSheetName)
+    ? targetSheetName
+    : undefined;
+
+  if (!selectedSheetName) {
+    // Prefer a sheet whose name matches the target respondent group
+    const groupMatched = sheetNames.find((name) => detectGroupFromSheetName(name) === group);
+    // Or prefer a raw response sheet over a summary sheet
+    const rawMatched = sheetNames.find((name) => /원본|응답|설문|raw|response/i.test(name));
+    selectedSheetName = groupMatched ?? rawMatched ?? sheetNames[0];
+  }
+
+  const sheet = workbook.Sheets[selectedSheetName];
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
 
   // Locate first non-empty header row
@@ -343,7 +399,7 @@ export async function parseSurveyExcelBytes(
     (row) => Array.isArray(row) && row.filter((cell) => String(cell ?? '').trim().length > 0).length >= 2,
   );
   if (headerRowIdx < 0) {
-    throw new Error('엑셀 시트에서 설문 문항 헤더 행을 찾지 못했습니다.');
+    throw new Error(`엑셀 시트("${selectedSheetName}")에서 설문 문항 헤더 행을 찾지 못했습니다.`);
   }
 
   const rawHeaders = (matrix[headerRowIdx] as unknown[]).map((h, i) => {
@@ -379,26 +435,71 @@ export async function parseSurveyExcelBytes(
     group,
     fileName,
     encoding: 'XLSX',
+    sheetName: selectedSheetName,
+    availableSheets: sheetNames,
     activeDomains,
   });
+}
+
+/**
+ * Parses a unified multi-sheet `.xlsx` workbook containing 학생 / 학부모 / 교직원 sheets at once.
+ */
+export async function parseMultiPartyExcelWorkbook(
+  buffer: ArrayBuffer,
+  fileName: string,
+  activeDomains?: string[],
+): Promise<Partial<Record<RespondentGroup, ParsedSurveyDataset>>> {
+  const sheetNames = await listExcelSheetNames(buffer);
+  const result: Partial<Record<RespondentGroup, ParsedSurveyDataset>> = {};
+
+  for (const sheetName of sheetNames) {
+    const group = detectGroupFromSheetName(sheetName);
+    if (!group || result[group]) continue;
+    try {
+      const ds = await parseSurveyExcelBytes(buffer, group, fileName, activeDomains, sheetName);
+      if (ds.rowCount > 0) {
+        result[group] = ds;
+      }
+    } catch {
+      // Skip unparseable auxiliary sheets
+    }
+  }
+  return result;
 }
 
 export async function parseSurveyFile(
   file: File,
   group: RespondentGroup,
   activeDomains?: string[],
+  targetSheetName?: string,
 ): Promise<ParsedSurveyDataset> {
   const lower = file.name.toLowerCase();
   const buffer = await file.arrayBuffer();
   if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
-    return parseSurveyExcelBytes(buffer, group, file.name, activeDomains);
+    return parseSurveyExcelBytes(buffer, group, file.name, activeDomains, targetSheetName);
   }
   const { text, encoding } = decodeSurveyCsvBytes(buffer);
   return parseSurveyCsvText(text, group, file.name, encoding, activeDomains);
 }
 
 /**
- * Rebuilds parsed survey rows when a user changes column kind (LIKERT / OPEN_ENDED / METADATA / EXCLUDED),
+ * Re-synchronizes column domains when the user switches school-level presets or deletes/adds custom domains.
+ */
+export function resyncDatasetDomains(
+  dataset: ParsedSurveyDataset,
+  activeDomains: string[],
+): ParsedSurveyDataset {
+  const normalized = normalizeDomainList(activeDomains);
+  const updatedColumns = dataset.columns.map((col) => {
+    const stillValid = normalized.includes(col.domain) && col.domain !== '기타';
+    const nextDomain = stillValid ? col.domain : guessEvalDomain(col.columnName, normalized);
+    return { ...col, domain: nextDomain };
+  });
+  return rebuildRowsWithMappings(dataset, updatedColumns);
+}
+
+/**
+ * Rebuilds parsed survey rows when a user changes column kind (LIKERT / OPEN_ENDED / SEGMENT / METADATA / EXCLUDED),
  * domain assignment, 4-point scale toggle, or reverse scoring.
  */
 export function rebuildRowsWithMappings(
@@ -419,6 +520,7 @@ export function rebuildRowsWithMappings(
   const rows: SurveyRow[] = sourceRows.map((raw, idx) => {
     const likertScores: Record<string, number> = {};
     const openEndedTexts: Record<string, string> = {};
+    const segments: Record<string, string> = {};
 
     for (const col of updatedColumns) {
       if (col.kind === 'METADATA' || col.kind === 'EXCLUDED') continue;
@@ -436,6 +538,8 @@ export function rebuildRowsWithMappings(
         if (val.length >= 2 && !/^[-.~!?\s]+$/.test(val)) {
           openEndedTexts[col.columnName] = val;
         }
+      } else if (col.kind === 'SEGMENT') {
+        segments[col.columnName] = val;
       }
     }
 
@@ -444,6 +548,7 @@ export function rebuildRowsWithMappings(
       group: dataset.group,
       likertScores,
       openEndedTexts,
+      ...(Object.keys(segments).length > 0 ? { segments } : {}),
     };
   });
 

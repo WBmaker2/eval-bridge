@@ -86,7 +86,15 @@ export const SENTIMENT_LABELS: Record<SentimentType, string> = {
   NEUTRAL: '중립',
 };
 
-export type SurveyColumnKind = 'LIKERT' | 'OPEN_ENDED' | 'METADATA' | 'EXCLUDED';
+export type SurveyColumnKind = 'LIKERT' | 'OPEN_ENDED' | 'SEGMENT' | 'METADATA' | 'EXCLUDED';
+
+export type ApiKeyStorageMode = 'LOCAL' | 'SESSION';
+export type AiProviderMode = 'GEMINI' | 'LOCAL_OLLAMA';
+
+export interface LocalAiConfig {
+  endpoint: string;
+  model: string;
+}
 
 export interface SurveyColumnMapping {
   columnName: string;
@@ -104,12 +112,15 @@ export interface SurveyRow {
   group: RespondentGroup;
   likertScores: Record<string, number>; // columnName -> 1..5 (4-pt converted to 1..5 if scaleMax === 4)
   openEndedTexts: Record<string, string>; // columnName -> raw text
+  segments?: Record<string, string>; // segmentColumn -> value (e.g., 학년 -> "3학년")
 }
 
 export interface ParsedSurveyDataset {
   group: RespondentGroup;
   fileName: string;
   encoding: 'UTF-8' | 'EUC-KR' | 'XLSX';
+  sheetName?: string;
+  availableSheets?: string[];
   rowCount: number;
   columns: SurveyColumnMapping[];
   rows: SurveyRow[];
@@ -132,6 +143,7 @@ export type PiiCategory =
   | 'CLASS_INFO'
   | 'STAFF_NAME'
   | 'NAME_PATTERN'
+  | 'SNS_HANDLE'
   | 'CUSTOM_BLOCK';
 
 export interface PiiMatchDetail {
@@ -146,18 +158,24 @@ export interface PiiRedactionResult {
   maskedCount: number;
 }
 
+export interface PiiAuditSample {
+  id: string;
+  group: RespondentGroup;
+  sourceType?: 'SURVEY' | 'DEPARTMENT_DOC';
+  sourceLabel?: string;
+  before: string;
+  after: string;
+  categories: PiiCategory[];
+}
+
 export interface PiiAuditSummary {
   totalResponsesChecked: number;
   responsesWithPii: number;
   totalMaskedTokens: number;
+  departmentDocsChecked?: number;
+  departmentMaskedTokens?: number;
   byCategory: Record<PiiCategory, number>;
-  samples: Array<{
-    id: string;
-    group: RespondentGroup;
-    before: string;
-    after: string;
-    categories: PiiCategory[];
-  }>;
+  samples: PiiAuditSample[];
 }
 
 export interface GroupMetric {
@@ -167,6 +185,16 @@ export interface GroupMetric {
   positiveRate: number; // % of >= 4
   negativeRate: number; // % of <= 2
   distribution: [number, number, number, number, number]; // counts for 1,2,3,4,5
+  polarizationIndex?: number; // min(positiveRate, negativeRate) * 2 (0..100)
+  isPolarized?: boolean; // both >= 25% & stdDev >= 1.1
+}
+
+export interface GapSignificance {
+  tStat: number;
+  pValue: number;
+  cohensD: number;
+  significant: 'P01' | 'P05' | 'NS';
+  lowSampleWarning: boolean;
 }
 
 export interface QuestionLikertStats {
@@ -176,6 +204,30 @@ export interface QuestionLikertStats {
   metric: GroupMetric;
   reverseScored?: boolean;
   scaleMax?: 4 | 5;
+}
+
+export interface SubgroupDomainStat {
+  group: RespondentGroup;
+  segmentColumn: string;
+  segmentValue: string;
+  respondentCount: number;
+  suppressed: boolean; // true when respondentCount < kAnonymityThreshold
+  domainMeans: Record<EvalDomain, { mean: number; count: number; positiveRate: number }>;
+}
+
+export interface AlignedQuestionComparison {
+  id: string;
+  domain: EvalDomain;
+  canonicalLabel: string;
+  student?: QuestionLikertStats;
+  parent?: QuestionLikertStats;
+  teacher?: QuestionLikertStats;
+  gapTeacherStudent: number | null;
+  gapTeacherParent: number | null;
+  gapMax: number;
+  gapMin: number;
+  isBlindSpot: boolean;
+  isTeacherBurnoutGap: boolean;
 }
 
 export interface DomainLikertStats {
@@ -188,6 +240,8 @@ export interface DomainLikertStats {
   overallPositiveRatePooled: number; // Respondent-pooled positive rate (auxiliary reference)
   gapTeacherParent: number | null; // teacher - parent
   gapTeacherStudent: number | null; // teacher - student
+  sigTeacherParent?: GapSignificance | null;
+  sigTeacherStudent?: GapSignificance | null;
   gapMax: number; // max positive gap (teacher higher than student/parent)
   gapMin: number; // min gap (negative when teacher lower than student/parent)
   absMaxGap: number; // max absolute difference across available groups
@@ -195,6 +249,8 @@ export interface DomainLikertStats {
   isTeacherBurnoutGap: boolean; // gapTeacherParent <= -0.5 || gapTeacherStudent <= -0.5
   previousYearMean?: number;
   yoyDelta?: number; // overallMean - previousYearMean
+  previousYearGroupMeans?: Partial<Record<RespondentGroup, number>>;
+  yoyGroupDeltas?: Partial<Record<RespondentGroup, number>>;
 }
 
 export interface QuantSummary {
@@ -205,6 +261,12 @@ export interface QuantSummary {
   blindSpotDomains: DomainLikertStats[];
   teacherBurnoutDomains: DomainLikertStats[];
   decliningTop3: DomainLikertStats[];
+  polarizedQuestions?: QuestionLikertStats[];
+  subgroupStats?: SubgroupDomainStat[];
+  alignedQuestions?: AlignedQuestionComparison[];
+  kAnonymityThreshold?: number;
+  yoyReferenceReportId?: string;
+  yoyReferenceYear?: number;
 }
 
 export interface OpenEndedClassification {
@@ -245,7 +307,8 @@ export interface DepartmentReflectionDoc {
   tableCount: number;
   paragraphCount: number;
   pdfBase64?: string;
-  pdfMode?: 'TEXT_EXTRACTED' | 'SCANNED_MULTIMODAL';
+  pdfBuffer?: ArrayBuffer;
+  pdfMode?: 'TEXT_EXTRACTED' | 'SCANNED_MULTIMODAL' | 'LOCAL_OCR_EXTRACTED';
   allowMultimodalUpload?: boolean;
   pageCount?: number;
 }
@@ -289,6 +352,32 @@ export interface WorkshopDiscussionPrompt {
   guidingQuestions: string[];
 }
 
+export interface WorkshopConsensusEntry {
+  id: string;
+  groupLabel: string; // e.g., "1분임"
+  relatedDomain: EvalDomain;
+  whatToChange: string;
+  whatToDrop: string;
+  ownerDepartment: string;
+  timeline: string;
+  mergedToPlan?: boolean;
+}
+
+export interface CopilotMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+}
+
+export interface DraftWorkspaceSettings {
+  schoolProfile: SchoolProfile;
+  activeDomains: string[];
+  allowlistText: string;
+  kAnonymityThreshold: number;
+  updatedAt: string;
+}
+
 export type HwpxReportFormat = 'MODERN' | 'OFFICIAL';
 
 export interface SchoolProfile {
@@ -300,13 +389,14 @@ export interface SchoolProfile {
   deepAnalysis: boolean;
   customDomains?: string[];
   modelId?: string;
+  aiProvider?: AiProviderMode;
 }
 
 export interface CurriculumEvalReport {
   id: string;
   createdAt: string;
   updatedAt?: string;
-  sourceMode: 'GEMINI_LIVE' | 'LOCAL_DEMO';
+  sourceMode: 'GEMINI_LIVE' | 'LOCAL_DEMO' | 'LOCAL_AI';
   schoolProfile: SchoolProfile;
   activeDomains?: string[];
   quantSummary: QuantSummary;
@@ -317,6 +407,7 @@ export interface CurriculumEvalReport {
   swotAnalysis: SwotAnalysis;
   nextYearActionPlan: NextYearActionItem[];
   workshopDiscussionPrompts: WorkshopDiscussionPrompt[];
+  workshopConsensus?: WorkshopConsensusEntry[];
   departmentDocNames: string[];
   codeExecutionNotes?: string;
   note?: string;
@@ -329,7 +420,7 @@ export interface ReportSummaryMeta {
   schoolName: string;
   academicYear: number;
   nextAcademicYear: number;
-  sourceMode: 'GEMINI_LIVE' | 'LOCAL_DEMO';
+  sourceMode: 'GEMINI_LIVE' | 'LOCAL_DEMO' | 'LOCAL_AI';
   totalRespondents: number;
   openEndedCount: number;
   blindSpotCount: number;

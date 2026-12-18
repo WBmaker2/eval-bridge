@@ -160,8 +160,15 @@ export async function generateDemoEvalBundle(): Promise<DemoBundle> {
           : TEACHER_OPEN_POOL;
     const openRate = group === 'STUDENT' ? 0.78 : group === 'PARENT' ? 0.76 : 0.75; // ~300 total open-ended
 
+    const segmentHeader = group === 'TEACHER' ? '구분' : '학년';
+    const segmentPool =
+      group === 'TEACHER'
+        ? ['담임교사', '교과전담', '부장교사']
+        : ['1학년', '2학년', '3학년'];
+
     const headers = [
       '타임스탬프',
+      segmentHeader,
       ...questions.map((q) => q.header),
       '학교 교육과정 운영에 대한 자유 의견 및 개선 건의사항',
     ];
@@ -170,14 +177,21 @@ export async function generateDemoEvalBundle(): Promise<DemoBundle> {
 
     for (let i = 0; i < count; i++) {
       const ts = `2026-11-${String(15 + (i % 10)).padStart(2, '0')} 14:${String(i % 60).padStart(2, '0')}`;
-      const cells = [ts];
+      const segVal = segmentPool[i % segmentPool.length];
+      // Intentional realistic grade difference: 3rd graders feel stronger assessment pressure
+      const gradeAdjustment = segVal === '3학년' ? -0.35 : segVal === '1학년' ? 0.2 : 0;
+      const cells = [ts, segVal];
       for (const q of questions) {
-        const mean =
+        const baseMean =
           group === 'STUDENT'
             ? q.studentMean
             : group === 'PARENT'
               ? q.parentMean
               : q.teacherMean;
+        const mean =
+          q.header.includes('수행평가') && group !== 'TEACHER'
+            ? Math.max(1.5, Math.min(4.8, baseMean + gradeAdjustment))
+            : baseMean;
         const score = sampleLikert(rng, mean);
         cells.push(formatScore(rng, score, groupIdx));
       }

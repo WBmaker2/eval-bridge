@@ -1,8 +1,12 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type {
+  AiProviderMode,
+  ApiKeyStorageMode,
   BlindSpotInsight,
   CurriculumEvalReport,
+  DraftWorkspaceSettings,
   EvalDomain,
+  LocalAiConfig,
   OpenEndedClassification,
   ReportSummaryMeta,
   SwotAnalysis,
@@ -40,6 +44,11 @@ interface ReportSnapshotRecord {
   report: CurriculumEvalReport;
 }
 
+interface DraftSettingsRecord {
+  id: string;
+  settings: DraftWorkspaceSettings;
+}
+
 interface EvalBridgeDbSchema extends DBSchema {
   checkpoints: {
     key: string;
@@ -57,12 +66,24 @@ interface EvalBridgeDbSchema extends DBSchema {
     key: string;
     value: ReportSnapshotRecord;
   };
+  draftSettings: {
+    key: string;
+    value: DraftSettingsRecord;
+  };
 }
 
 const DB_NAME = 'eval-bridge-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const API_KEY_STORAGE = 'eval_bridge_gemini_api_key';
+const API_KEY_MODE_STORAGE = 'eval_bridge_api_key_storage_mode';
 const MODEL_STORAGE = 'eval_bridge_gemini_model';
+const AI_PROVIDER_STORAGE = 'eval_bridge_ai_provider';
+const LOCAL_AI_CONFIG_STORAGE = 'eval_bridge_local_ai_config';
+
+export const DEFAULT_LOCAL_AI_CONFIG: LocalAiConfig = {
+  endpoint: 'http://localhost:11434',
+  model: 'gemma3:4b',
+};
 
 let dbPromise: Promise<IDBPDatabase<EvalBridgeDbSchema>> | null = null;
 
@@ -87,31 +108,115 @@ async function getDb(): Promise<IDBPDatabase<EvalBridgeDbSchema> | null> {
         if (!db.objectStoreNames.contains('reports')) {
           db.createObjectStore('reports', { keyPath: 'id' });
         }
+        if (!db.objectStoreNames.contains('draftSettings')) {
+          db.createObjectStore('draftSettings', { keyPath: 'id' });
+        }
       },
     });
   }
   return dbPromise;
 }
 
+export function loadApiKeyStorageMode(): ApiKeyStorageMode {
+  try {
+    const raw = localStorage.getItem(API_KEY_MODE_STORAGE);
+    return raw === 'SESSION' ? 'SESSION' : 'LOCAL';
+  } catch {
+    return 'LOCAL';
+  }
+}
+
 export function loadStoredApiKey(): string {
   try {
+    // Check sessionStorage first (public PC mode), then localStorage (default persistent mode)
+    const sessionKey = sessionStorage.getItem(API_KEY_STORAGE);
+    if (sessionKey) return sessionKey;
     return localStorage.getItem(API_KEY_STORAGE) ?? '';
   } catch {
     return '';
   }
 }
 
-export function saveStoredApiKey(apiKey: string): void {
+export function saveStoredApiKey(
+  apiKey: string,
+  mode: ApiKeyStorageMode = loadApiKeyStorageMode(),
+): void {
   try {
+    localStorage.setItem(API_KEY_MODE_STORAGE, mode);
     const trimmed = apiKey.trim();
     if (!trimmed) {
       localStorage.removeItem(API_KEY_STORAGE);
+      sessionStorage.removeItem(API_KEY_STORAGE);
+      return;
+    }
+    if (mode === 'SESSION') {
+      sessionStorage.setItem(API_KEY_STORAGE, trimmed);
+      localStorage.removeItem(API_KEY_STORAGE);
     } else {
       localStorage.setItem(API_KEY_STORAGE, trimmed);
+      sessionStorage.removeItem(API_KEY_STORAGE);
     }
   } catch {
     // Ignore storage quota / private mode errors
   }
+}
+
+export function loadAiProviderMode(): AiProviderMode {
+  try {
+    const raw = localStorage.getItem(AI_PROVIDER_STORAGE);
+    return raw === 'LOCAL_OLLAMA' ? 'LOCAL_OLLAMA' : 'GEMINI';
+  } catch {
+    return 'GEMINI';
+  }
+}
+
+export function saveAiProviderMode(mode: AiProviderMode): void {
+  try {
+    localStorage.setItem(AI_PROVIDER_STORAGE, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadLocalAiConfig(): LocalAiConfig {
+  try {
+    const raw = localStorage.getItem(LOCAL_AI_CONFIG_STORAGE);
+    if (!raw) return DEFAULT_LOCAL_AI_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<LocalAiConfig>;
+    return {
+      endpoint: parsed.endpoint?.trim() || DEFAULT_LOCAL_AI_CONFIG.endpoint,
+      model: parsed.model?.trim() || DEFAULT_LOCAL_AI_CONFIG.model,
+    };
+  } catch {
+    return DEFAULT_LOCAL_AI_CONFIG;
+  }
+}
+
+export function saveLocalAiConfig(config: LocalAiConfig): void {
+  try {
+    localStorage.setItem(
+      LOCAL_AI_CONFIG_STORAGE,
+      JSON.stringify({
+        endpoint: config.endpoint.trim() || DEFAULT_LOCAL_AI_CONFIG.endpoint,
+        model: config.model.trim() || DEFAULT_LOCAL_AI_CONFIG.model,
+      }),
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function saveDraftSettings(settings: DraftWorkspaceSettings): Promise<void> {
+  const db = await getDb();
+  if (!db) return;
+  await db.put('draftSettings', { id: 'default', settings });
+}
+
+export async function loadDraftSettings(): Promise<DraftWorkspaceSettings | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rec = await db.get('draftSettings', 'default');
+  return rec?.settings ?? null;
 }
 
 export function loadStoredModelId(): string {
@@ -302,6 +407,25 @@ export async function loadReportById(id: string): Promise<CurriculumEvalReport |
   const latest = await db.get('reports', 'latest');
   if (latest && latest.report.id === id) return latest.report;
   return null;
+}
+
+export async function loadAllSavedReports(): Promise<CurriculumEvalReport[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const all = await db.getAll('reports');
+  const seen = new Set<string>();
+  const reports: CurriculumEvalReport[] = [];
+  for (const rec of all) {
+    if (rec.id === 'latest') continue;
+    if (seen.has(rec.report.id)) continue;
+    seen.add(rec.report.id);
+    reports.push(rec.report);
+  }
+  if (reports.length === 0) {
+    const latest = all.find((r) => r.id === 'latest');
+    if (latest) reports.push(latest.report);
+  }
+  return reports.sort((a, b) => (b.updatedAt ?? b.createdAt).localeCompare(a.updatedAt ?? a.createdAt));
 }
 
 export async function deleteReportById(id: string): Promise<void> {

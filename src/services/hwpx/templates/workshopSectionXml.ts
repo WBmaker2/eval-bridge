@@ -1,4 +1,4 @@
-import type { CurriculumEvalReport } from '../../../types/evalBridge';
+import type { CurriculumEvalReport, HwpxReportFormat } from '../../../types/evalBridge';
 import {
   buildParagraphXml,
   buildSectionOpenXml,
@@ -10,14 +10,18 @@ import {
  * Generates Contents/section0.xml for the 1~2 page Staff Curriculum Workshop
  * Discussion Handout (.hwpx) ready for tabletop distribution.
  */
-export function buildWorkshopSectionXml(report: CurriculumEvalReport): string {
+export function buildWorkshopSectionXml(
+  report: CurriculumEvalReport,
+  format: HwpxReportFormat = 'MODERN',
+): string {
+  const isOfficial = format === 'OFFICIAL';
   const { schoolProfile, quantSummary, blindSpots, workshopDiscussionPrompts } = report;
   const parts: string[] = [];
   let pId = 2;
   let tblId = 200;
 
   const title = `${schoolProfile.nextAcademicYear}학년도 교육과정 수립을 위한 교직원 대토론회 발제지`;
-  parts.push(buildSectionOpenXml(title));
+  parts.push(buildSectionOpenXml(title, { includePageNumberFooter: isOfficial }));
 
   parts.push(
     buildParagraphXml(
@@ -26,9 +30,9 @@ export function buildWorkshopSectionXml(report: CurriculumEvalReport): string {
     ),
   );
 
-  // Part 1: Blind Spot TOP 3 Snapshot
+  // Part 1: Bidirectional Blind Spot TOP 3 Snapshot (includes both demand gap & teacher burnout)
   parts.push(
-    buildParagraphXml('1. 우리 학교 3주체 인식 괴리(Blind Spot) TOP 3 핵심 수치', {
+    buildParagraphXml('1. 우리 학교 3주체 양방향 인식 괴리(Blind Spot · 교직원 소진) TOP 3 핵심 수치', {
       id: pId++,
       paraPrId: 3,
       charPrId: 2,
@@ -36,7 +40,9 @@ export function buildWorkshopSectionXml(report: CurriculumEvalReport): string {
   );
 
   const top3Domains = [...quantSummary.domainScores]
-    .sort((a, b) => b.gapMax - a.gapMax)
+    .sort(
+      (a, b) => Math.max(b.gapMax, Math.abs(b.gapMin)) - Math.max(a.gapMax, Math.abs(a.gapMin)),
+    )
     .slice(0, 3);
 
   const top3Rows: TableCellSpec[][] = [
@@ -51,6 +57,10 @@ export function buildWorkshopSectionXml(report: CurriculumEvalReport): string {
     ...top3Domains.map((d, idx) => {
       const matchedBs = blindSpots.find((b) => b.domain === d.domain);
       const voice = matchedBs?.studentParentVoice[0] ?? '주관식 개선 요청 집중';
+      const isBurnout = d.isTeacherBurnoutGap && !d.isBlindSpot;
+      const gapCellText = isBurnout
+        ? `${d.gapMin.toFixed(2)}점 (교직원 소진)`
+        : `${d.gapMax > 0 ? '+' : ''}${d.gapMax.toFixed(2)}점${d.isBlindSpot ? ' (경고)' : ''}`;
       return [
         {
           text: `${idx + 1}위. ${d.domain}`,
@@ -61,10 +71,10 @@ export function buildWorkshopSectionXml(report: CurriculumEvalReport): string {
         { text: d.student ? `${d.student.mean.toFixed(2)}점` : '-', paraPrId: 1 },
         { text: d.parent ? `${d.parent.mean.toFixed(2)}점` : '-', paraPrId: 1 },
         {
-          text: `+${d.gapMax.toFixed(2)}점${d.isBlindSpot ? ' (경고)' : ''}`,
+          text: gapCellText,
           paraPrId: 1,
-          charPrId: d.isBlindSpot ? 5 : 4,
-          borderFillId: d.isBlindSpot ? 4 : 2,
+          charPrId: d.isBlindSpot || isBurnout ? 5 : 4,
+          borderFillId: d.isBlindSpot ? 4 : isBurnout ? 5 : 2,
         },
         { text: voice.slice(0, 75) },
       ];

@@ -37,7 +37,9 @@ export function buildThreePartyBarSvgString(domains: DomainLikertStats[]): strin
       const cx = padLeft + slotW * idx + slotW / 2;
       const highlight = d.isBlindSpot
         ? `<rect x="${(padLeft + slotW * idx + 4).toFixed(1)}" y="${padTop - 6}" width="${(slotW - 8).toFixed(1)}" height="${chartH + 8}" rx="8" fill="#FEF2F2" opacity="0.85"/>`
-        : '';
+        : d.isTeacherBurnoutGap
+          ? `<rect x="${(padLeft + slotW * idx + 4).toFixed(1)}" y="${padTop - 6}" width="${(slotW - 8).toFixed(1)}" height="${chartH + 8}" rx="8" fill="#F5F3FF" opacity="0.85"/>`
+          : '';
 
       const bars = [
         { val: d.student?.mean ?? null, color: '#2563EB', offset: -barW - 3 },
@@ -79,7 +81,9 @@ export function buildThreePartyBarSvgString(domains: DomainLikertStats[]): strin
 }
 
 export function buildDumbbellGapSvgString(domains: DomainLikertStats[]): string {
-  const sorted = [...domains].sort((a, b) => b.gapMax - a.gapMax);
+  const sorted = [...domains].sort(
+    (a, b) => Math.max(b.gapMax, Math.abs(b.gapMin)) - Math.max(a.gapMax, Math.abs(a.gapMin)),
+  );
   const width = 760;
   const rowH = 42;
   const padTop = 44;

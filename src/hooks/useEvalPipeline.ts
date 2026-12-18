@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AiProviderMode,
   BlindSpotInsight,
   CurriculumEvalReport,
   DepartmentReflectionDoc,
   EvalDomain,
+  LocalAiConfig,
   NextYearActionItem,
   OpenEndedClassification,
   OpenEndedItem,
@@ -12,9 +14,11 @@ import type {
   ReportSummaryMeta,
   SchoolProfile,
   SwotAnalysis,
+  WorkshopConsensusEntry,
   WorkshopDiscussionPrompt,
 } from '../types/evalBridge';
 import {
+  mergeWorkshopConsensusIntoPlan,
   runLocalDemoSynthesis,
   runStage2Triangulation,
   runStage3NextYearPlan,
@@ -120,6 +124,8 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
     async (params: {
       apiKey: string;
       modelId?: string;
+      aiProvider?: AiProviderMode;
+      localAiConfig?: LocalAiConfig;
       schoolProfile: SchoolProfile;
       activeDomains: string[];
       quantSummary: QuantSummary;
@@ -131,6 +137,8 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
       const {
         apiKey,
         modelId,
+        aiProvider = 'GEMINI',
+        localAiConfig,
         schoolProfile,
         activeDomains,
         quantSummary,
@@ -142,7 +150,10 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
-      const resolvedModel = modelId || schoolProfile.modelId || GEMINI_MODEL;
+      const isLocalOllama = aiProvider === 'LOCAL_OLLAMA' && Boolean(localAiConfig);
+      const resolvedModel = isLocalOllama
+        ? localAiConfig!.model
+        : modelId || schoolProfile.modelId || GEMINI_MODEL;
       const sessionKey = buildSessionKey({
         schoolProfile,
         activeDomains,
@@ -152,7 +163,7 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
       });
 
       try {
-        const client = createGeminiClient(apiKey);
+        const client = isLocalOllama ? undefined : createGeminiClient(apiKey);
         if (resetCheckpoint) {
           await Promise.all([
             clearBatchCheckpoint(sessionKey),
@@ -160,31 +171,33 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
           ]);
         }
 
-        // Stage 1: Batch open-ended classification
+        // Stage 1: Batch open-ended classification (with local trivial-noise pre-filter)
         setProgress({
           stage: 'STAGE_1_CLUSTERING',
-          message: `Stage 1/3: 비식별 주관식 ${openEndedItems.length}건 배치 군집화 진행 중 (${resolvedModel} · thinking: minimal)...`,
+          message: `Stage 1/3: 비식별 주관식 ${openEndedItems.length}건 배치 군집화 진행 중 (${resolvedModel})...`,
           completedBatches: 0,
-          totalBatches: Math.ceil(openEndedItems.length / 60),
+          totalBatches: Math.ceil(openEndedItems.length / (isLocalOllama ? 25 : 60)),
           processedResponses: 0,
           totalResponses: openEndedItems.length,
-          fallbackSequential: false,
+          fallbackSequential: isLocalOllama,
         });
 
         const classifications = await runOpenEndedBatchQueue({
           client,
+          localAiConfig: isLocalOllama ? localAiConfig : undefined,
           model: resolvedModel,
           items: openEndedItems,
           sessionKey,
           activeDomains,
-          batchSize: 60,
+          batchSize: isLocalOllama ? 25 : 60,
           signal: controller.signal,
           onProgress: (q) => {
+            const filterNote = q.preFilteredCount ? ` · 단답 ${q.preFilteredCount}건 로컬 즉시분류` : '';
             setProgress({
               stage: 'STAGE_1_CLUSTERING',
-              message: q.fallbackSequential
-                ? `Stage 1/3: 429 감지 → 순차 안정 모드로 전환 (${q.processedResponses}/${q.totalResponses}건)`
-                : `Stage 1/3: 주관식 배치 군집화 (${q.processedResponses}/${q.totalResponses}건 완료)`,
+              message: q.fallbackSequential && !isLocalOllama
+                ? `Stage 1/3: 429 감지 → 순차 안정 모드로 전환 (${q.processedResponses}/${q.totalResponses}건${filterNote})`
+                : `Stage 1/3: 주관식 배치 군집화 (${q.processedResponses}/${q.totalResponses}건 완료${filterNote})`,
               completedBatches: q.completedBatches,
               totalBatches: q.totalBatches,
               processedResponses: q.processedResponses,
@@ -202,7 +215,9 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
           setProgress((prev) => ({
             ...prev,
             stage: 'STAGE_2_TRIANGULATION',
-            message: `Stage 2/3: 3주체 객관식·주관식·부서반성 삼각검증 및 Python 교차 검산 중 (thinking: ${schoolProfile.deepAnalysis ? 'high' : 'medium'})...`,
+            message: isLocalOllama
+              ? `Stage 2/3: 로컬 Ollama(${resolvedModel})로 3주체·부서반성 삼각검증 중...`
+              : `Stage 2/3: 3주체 객관식·주관식·부서반성 삼각검증 및 Python 교차 검산 중 (thinking: ${schoolProfile.deepAnalysis ? 'high' : 'medium'})...`,
           }));
 
           triangulation = await runStage2Triangulation(client, {
@@ -213,6 +228,7 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
             departmentDocs,
             previousYearBaseline,
             model: resolvedModel,
+            localAiConfig: isLocalOllama ? localAiConfig : undefined,
             signal: controller.signal,
           });
           await saveStage2Checkpoint(sessionKey, triangulation);
@@ -237,14 +253,20 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
           quantSummary,
           triangulation,
           model: resolvedModel,
+          localAiConfig: isLocalOllama ? localAiConfig : undefined,
           signal: controller.signal,
         });
 
         const finalReport: CurriculumEvalReport = {
-          id: `gemini-${Date.now()}`,
+          id: `${isLocalOllama ? 'ollama' : 'gemini'}-${Date.now()}`,
           createdAt: new Date().toISOString(),
-          sourceMode: 'GEMINI_LIVE',
-          schoolProfile: { ...schoolProfile, customDomains: activeDomains, modelId: resolvedModel },
+          sourceMode: isLocalOllama ? 'LOCAL_AI' : 'GEMINI_LIVE',
+          schoolProfile: {
+            ...schoolProfile,
+            customDomains: activeDomains,
+            modelId: resolvedModel,
+            aiProvider,
+          },
           activeDomains,
           quantSummary,
           openEndedClassifications: classifications,
@@ -286,6 +308,171 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
       }
     },
     [refreshSavedReports],
+  );
+
+  /**
+   * Partial Re-synthesis: Re-runs ONLY Stage 2 & Stage 3 using manually corrected open-ended classifications
+   * without repeating Stage 1 batch clustering!
+   */
+  const rerunFromStage2 = useCallback(
+    async (params: {
+      apiKey: string;
+      modelId?: string;
+      aiProvider?: AiProviderMode;
+      localAiConfig?: LocalAiConfig;
+      departmentDocs: DepartmentReflectionDoc[];
+      previousYearBaseline: Partial<Record<EvalDomain, number>>;
+    }): Promise<boolean> => {
+      if (!report) return false;
+      const { apiKey, modelId, aiProvider = 'GEMINI', localAiConfig, departmentDocs, previousYearBaseline } =
+        params;
+      const isLocalOllama = aiProvider === 'LOCAL_OLLAMA' && Boolean(localAiConfig);
+      const resolvedModel = isLocalOllama
+        ? localAiConfig!.model
+        : modelId || report.schoolProfile.modelId || GEMINI_MODEL;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const client = isLocalOllama ? undefined : createGeminiClient(apiKey);
+        const activeDomains = report.activeDomains ?? report.schoolProfile.customDomains;
+        const freshClusters = aggregateTopicClusters(report.openEndedClassifications, activeDomains);
+
+        setProgress({
+          stage: 'STAGE_2_TRIANGULATION',
+          message: `부분 재분석(Stage 2/3): 교정된 주관식 ${report.openEndedClassifications.length}건 집계로 삼각검증 재실행 중...`,
+          completedBatches: 1,
+          totalBatches: 1,
+          processedResponses: report.openEndedClassifications.length,
+          totalResponses: report.openEndedClassifications.length,
+          fallbackSequential: false,
+        });
+
+        const triangulation = await runStage2Triangulation(client, {
+          schoolProfile: report.schoolProfile,
+          activeDomains,
+          quantSummary: report.quantSummary,
+          topicClusters: freshClusters,
+          departmentDocs,
+          previousYearBaseline,
+          model: resolvedModel,
+          localAiConfig: isLocalOllama ? localAiConfig : undefined,
+          signal: controller.signal,
+        });
+
+        setProgress((prev) => ({
+          ...prev,
+          stage: 'STAGE_3_ACTION_PLAN',
+          message: '부분 재분석(Stage 3/3): 새 삼각검증 기반 차년도 개선 과제·발제지 재생성 중...',
+        }));
+
+        const stage3 = await runStage3NextYearPlan(client, {
+          schoolProfile: report.schoolProfile,
+          activeDomains,
+          quantSummary: report.quantSummary,
+          triangulation,
+          model: resolvedModel,
+          localAiConfig: isLocalOllama ? localAiConfig : undefined,
+          signal: controller.signal,
+        });
+
+        persistUpdatedReport((prev) => ({
+          ...prev,
+          topicClusters: freshClusters,
+          executiveSummary: triangulation.executiveSummary,
+          blindSpots: triangulation.blindSpots,
+          swotAnalysis: triangulation.swotAnalysis,
+          nextYearActionPlan: stage3.nextYearActionPlan,
+          workshopDiscussionPrompts: stage3.workshopDiscussionPrompts,
+          codeExecutionNotes: triangulation.codeExecutionNotes ?? prev.codeExecutionNotes,
+        }));
+
+        setProgress((prev) => ({
+          ...prev,
+          stage: 'COMPLETED',
+          message: '교정된 주관식 집계를 반영한 Stage 2·3 부분 재분석이 완료되었습니다.',
+        }));
+        return true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : '부분 재분석 중 오류가 발생했습니다.';
+        setProgress((prev) => ({ ...prev, stage: 'ERROR', message, error: message }));
+        return false;
+      } finally {
+        abortControllerRef.current = null;
+      }
+    },
+    [report, persistUpdatedReport],
+  );
+
+  /**
+   * Partial Re-synthesis: Re-runs ONLY Stage 3 (Action Plan & Workshop Handout)
+   * using user-edited Blind Spots, SWOT, and School Vision.
+   */
+  const rerunStage3Only = useCallback(
+    async (params: {
+      apiKey: string;
+      modelId?: string;
+      aiProvider?: AiProviderMode;
+      localAiConfig?: LocalAiConfig;
+    }): Promise<boolean> => {
+      if (!report) return false;
+      const { apiKey, modelId, aiProvider = 'GEMINI', localAiConfig } = params;
+      const isLocalOllama = aiProvider === 'LOCAL_OLLAMA' && Boolean(localAiConfig);
+      const resolvedModel = isLocalOllama
+        ? localAiConfig!.model
+        : modelId || report.schoolProfile.modelId || GEMINI_MODEL;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const client = isLocalOllama ? undefined : createGeminiClient(apiKey);
+        const activeDomains = report.activeDomains ?? report.schoolProfile.customDomains;
+
+        setProgress({
+          stage: 'STAGE_3_ACTION_PLAN',
+          message: '부분 재분석(Stage 3): 수정된 인식 괴리·SWOT으로 차년도 과제와 발제지 재생성 중...',
+          completedBatches: 1,
+          totalBatches: 1,
+          processedResponses: report.openEndedClassifications.length,
+          totalResponses: report.openEndedClassifications.length,
+          fallbackSequential: false,
+        });
+
+        const stage3 = await runStage3NextYearPlan(client, {
+          schoolProfile: report.schoolProfile,
+          activeDomains,
+          quantSummary: report.quantSummary,
+          triangulation: {
+            executiveSummary: report.executiveSummary,
+            blindSpots: report.blindSpots,
+            swotAnalysis: report.swotAnalysis,
+          },
+          model: resolvedModel,
+          localAiConfig: isLocalOllama ? localAiConfig : undefined,
+          signal: controller.signal,
+        });
+
+        persistUpdatedReport((prev) => ({
+          ...prev,
+          nextYearActionPlan: stage3.nextYearActionPlan,
+          workshopDiscussionPrompts: stage3.workshopDiscussionPrompts,
+        }));
+
+        setProgress((prev) => ({
+          ...prev,
+          stage: 'COMPLETED',
+          message: '차년도 개선 과제와 대토론회 발제지가 새롭게 재생성되었습니다.',
+        }));
+        return true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Stage 3 재생성 중 오류가 발생했습니다.';
+        setProgress((prev) => ({ ...prev, stage: 'ERROR', message, error: message }));
+        return false;
+      } finally {
+        abortControllerRef.current = null;
+      }
+    },
+    [report, persistUpdatedReport],
   );
 
   const runDemoPreview = useCallback(
@@ -360,6 +547,29 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
     [persistUpdatedReport],
   );
 
+  const updateWorkshopConsensus = useCallback(
+    (nextConsensus: WorkshopConsensusEntry[]) => {
+      persistUpdatedReport((prev) => ({ ...prev, workshopConsensus: nextConsensus }));
+    },
+    [persistUpdatedReport],
+  );
+
+  const mergeConsensusToActionPlan = useCallback(() => {
+    persistUpdatedReport((prev) => {
+      const entries = prev.workshopConsensus ?? [];
+      const mergedPlan = mergeWorkshopConsensusIntoPlan(
+        prev.nextYearActionPlan,
+        entries,
+        prev.schoolProfile.nextAcademicYear,
+      );
+      return {
+        ...prev,
+        nextYearActionPlan: mergedPlan,
+        workshopConsensus: entries.map((e) => ({ ...e, mergedToPlan: true })),
+      };
+    });
+  }, [persistUpdatedReport]);
+
   const selectSavedReport = useCallback(async (id: string): Promise<CurriculumEvalReport | null> => {
     const loaded = await loadReportById(id);
     if (loaded) {
@@ -396,6 +606,8 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
     progress,
     isRunning,
     runLiveGeminiPipeline,
+    rerunFromStage2,
+    rerunStage3Only,
     runDemoPreview,
     cancelPipeline,
     updateExecutiveSummary,
@@ -404,6 +616,8 @@ export function useEvalPipeline(initialReport: CurriculumEvalReport | null = nul
     updateOpenEndedClassifications,
     updateActionPlan,
     updateWorkshopPrompts,
+    updateWorkshopConsensus,
+    mergeConsensusToActionPlan,
     selectSavedReport,
     removeSavedReport,
     importReportJson,

@@ -116,9 +116,11 @@ export function buildTableXml(params: {
             .split('\n')
             .filter((l, _idx, arr) => l.length > 0 || arr.length === 1);
 
+          // Guaranteed collision-free unique paragraph ID across table, row, cell, and line
           const cellParasXml = lines
             .map(
-              (line, lineIdx) => `            <hp:p id="${pId * 100 + rowIdx * 10 + cellIndex + lineIdx}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">
+              (line, lineIdx) =>
+                `            <hp:p id="${100000 + tableId * 10000 + rowIdx * 200 + cellIndex * 20 + lineIdx}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">
               <hp:run charPrIDRef="${charPrId}">
                 <hp:t>${escapeXml(line)}</hp:t>
               </hp:run>

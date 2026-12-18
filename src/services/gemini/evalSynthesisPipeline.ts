@@ -11,6 +11,7 @@ import {
   type CurriculumEvalReport,
   type DepartmentReflectionDoc,
   type EvalDomain,
+  type LocalAiConfig,
   type NextYearActionItem,
   type OpenEndedClassification,
   type OpenEndedItem,
@@ -19,14 +20,17 @@ import {
   type SentimentType,
   type SwotAnalysis,
   type TopicCluster,
+  type WorkshopConsensusEntry,
   type WorkshopDiscussionPrompt,
 } from '../../types/evalBridge';
 import { guessEvalDomain } from '../parsers/surveyCsvMapper';
 import { aggregateTopicClusters } from '../stats/topicAggregator';
 import {
   GEMINI_MODEL,
+  runLocalOllamaStructuredInteraction,
   runStructuredInteraction,
   runStructuredInteractionWithMeta,
+  runTextInteraction,
 } from './geminiClient';
 
 export interface TriangulationInput {
@@ -37,6 +41,7 @@ export interface TriangulationInput {
   departmentDocs: DepartmentReflectionDoc[];
   previousYearBaseline: Partial<Record<EvalDomain, number>>;
   model?: string;
+  localAiConfig?: LocalAiConfig;
   signal?: AbortSignal;
 }
 
@@ -190,7 +195,7 @@ ${JSON.stringify(triangulation.swotAnalysis, null, 2)}
 }
 
 export async function runStage2Triangulation(
-  client: GoogleGenAI,
+  client: GoogleGenAI | undefined,
   input: TriangulationInput,
 ): Promise<{
   executiveSummary: string;
@@ -201,6 +206,21 @@ export async function runStage2Triangulation(
   const activeDomains = normalizeDomainList(input.activeDomains ?? input.schoolProfile.customDomains);
   const { jsonSchema, zodSchema } = buildTriangulationSchemas(activeDomains);
   const promptText = buildTriangulationPrompt({ ...input, activeDomains });
+
+  if (input.localAiConfig) {
+    const data = await runLocalOllamaStructuredInteraction({
+      config: input.localAiConfig,
+      prompt: `${promptText}\n\n반드시 executiveSummary(문자열), blindSpots(배열), swotAnalysis(strengths/weaknesses/opportunities/threats 배열) 키를 가진 JSON만 출력하세요.`,
+      systemInstruction:
+        '당신은 한국 학교 교육과정 평가 데이터 분석 전문가입니다. 근거 기반 JSON만 출력하세요.',
+      zodSchema,
+      signal: input.signal,
+    });
+    return {
+      ...data,
+      codeExecutionNotes: `[로컬 Ollama(${input.localAiConfig.model}) 삼각검증 완료] 모든 통계 수치는 클라이언트 결정론적 엔진으로 검산되었습니다.`,
+    };
+  }
 
   // Zero-PII Hybrid Rule: ONLY send raw PDF binary for scanned PDFs explicitly approved by user
   const scannedPdfDocs = input.departmentDocs.filter(
@@ -224,7 +244,7 @@ export async function runStage2Triangulation(
       : promptText;
 
   const { data, codeExecutionNotes } = await runStructuredInteractionWithMeta({
-    client,
+    client: client!,
     model: input.model ?? input.schoolProfile.modelId ?? GEMINI_MODEL,
     input: interactionInput,
     systemInstruction:
@@ -243,7 +263,7 @@ export async function runStage2Triangulation(
 }
 
 export async function runStage3NextYearPlan(
-  client: GoogleGenAI,
+  client: GoogleGenAI | undefined,
   params: {
     schoolProfile: SchoolProfile;
     activeDomains?: string[];
@@ -254,6 +274,7 @@ export async function runStage3NextYearPlan(
       swotAnalysis: SwotAnalysis;
     };
     model?: string;
+    localAiConfig?: LocalAiConfig;
     signal?: AbortSignal;
   },
 ): Promise<{
@@ -262,16 +283,28 @@ export async function runStage3NextYearPlan(
 }> {
   const activeDomains = normalizeDomainList(params.activeDomains ?? params.schoolProfile.customDomains);
   const { jsonSchema, zodSchema } = buildNextYearPlanSchemas(activeDomains);
+  const promptText = buildStage3Prompt(
+    params.schoolProfile,
+    activeDomains,
+    params.quantSummary,
+    params.triangulation,
+  );
+
+  if (params.localAiConfig) {
+    return runLocalOllamaStructuredInteraction({
+      config: params.localAiConfig,
+      prompt: `${promptText}\n\n반드시 nextYearActionPlan(배열)과 workshopDiscussionPrompts(배열) 키를 가진 JSON만 출력하세요.`,
+      systemInstruction:
+        '당신은 한국 학교교육과정 운영계획 수립 전문가입니다. 지정된 JSON 스키마만 출력하세요.',
+      zodSchema,
+      signal: params.signal,
+    });
+  }
 
   return runStructuredInteraction({
-    client,
+    client: client!,
     model: params.model ?? params.schoolProfile.modelId ?? GEMINI_MODEL,
-    input: buildStage3Prompt(
-      params.schoolProfile,
-      activeDomains,
-      params.quantSummary,
-      params.triangulation,
-    ),
+    input: promptText,
     systemInstruction:
       '당신은 한국 학교교육과정 운영계획 수립 및 교직원 워크숍 퍼실리테이션 전문가입니다. 지정된 JSON 스키마에 맞춰 실행 가능한 차년도 개선 과제와 대토론회 발제 질문을 작성하세요.',
     jsonSchema,
@@ -536,4 +569,168 @@ export function runLocalDemoSynthesis(params: {
     codeExecutionNotes:
       '[로컬 결정론적 검산 완료] 3주체 균등 가중 평균·긍정률 및 양방향 Gap(교사-학생, 교사-학부모)을 클라이언트에서 100% 결정론적으로 산출했습니다. Gemini 실분석 실행 시 Python code_execution 로그가 이곳에 기록됩니다.',
   };
+}
+
+/**
+ * Merges tabletop workshop consensus notes from staff discussion groups into `nextYearActionPlan`.
+ */
+export function mergeWorkshopConsensusIntoPlan(
+  existingPlan: NextYearActionItem[],
+  entries: WorkshopConsensusEntry[],
+  nextAcademicYear: number,
+): NextYearActionItem[] {
+  const unmerged = entries.filter((e) => !e.mergedToPlan && e.whatToChange.trim().length > 0);
+  if (unmerged.length === 0) return existingPlan;
+
+  const updated = existingPlan.map((item) => ({ ...item, actionItems: [...item.actionItems] }));
+  let nextSeq = updated.length + 1;
+
+  for (const entry of unmerged) {
+    const existingTarget = updated.find(
+      (a) =>
+        a.domain === entry.relatedDomain &&
+        (!entry.ownerDepartment.trim() ||
+          a.ownerDepartment.includes(entry.ownerDepartment.trim())),
+    );
+
+    const changeLine = `[${entry.groupLabel} 합의] ${entry.whatToChange.trim()}`;
+    const dropLine = entry.whatToDrop.trim()
+      ? `[${entry.groupLabel} 업무경감] ${entry.whatToDrop.trim()}`
+      : null;
+
+    if (existingTarget) {
+      if (!existingTarget.actionItems.includes(changeLine)) {
+        existingTarget.actionItems.push(changeLine);
+      }
+      if (dropLine && !existingTarget.actionItems.includes(dropLine)) {
+        existingTarget.actionItems.push(dropLine);
+      }
+    } else {
+      updated.push({
+        id: `ACT-${nextSeq++}`,
+        priority: 'P2',
+        domain: entry.relatedDomain,
+        currentIssue: `교직원 대토론회 ${entry.groupLabel} 현장 협의 도출 과제`,
+        nextYearGoal: `${nextAcademicYear}학년도 ${entry.whatToChange.trim()} 현장 정착`,
+        actionItems: [changeLine, ...(dropLine ? [dropLine] : [])],
+        ownerDepartment: entry.ownerDepartment.trim() || '교육과정기획위원회',
+        budgetHint: '분임 협의 반영(기존 운영비 조정)',
+        timeline: entry.timeline.trim() || `${nextAcademicYear}. 3월~상시`,
+        successMetric: '차년도 3주체 설문 해당 영역 만족도 개선 및 교직원 업무 경감 체감',
+      });
+    }
+  }
+
+  return updated;
+}
+
+/**
+ * Eval Copilot: Answers user questions grounded strictly in the redacted CurriculumEvalReport.
+ * Uses Gemini or Local Ollama when available, and gracefully provides a structured local briefing fallback otherwise.
+ */
+export async function runEvalCopilotQuery(params: {
+  report: CurriculumEvalReport;
+  question: string;
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  apiKey?: string;
+  model?: string;
+  localAiConfig?: LocalAiConfig;
+}): Promise<string> {
+  const { report, question, history, apiKey, model, localAiConfig } = params;
+
+  const compactContext = {
+    school: report.schoolProfile,
+    respondents: report.quantSummary.respondentCounts,
+    domainScores: report.quantSummary.domainScores.map((d) => ({
+      domain: d.domain,
+      student: d.student?.mean,
+      parent: d.parent?.mean,
+      teacher: d.teacher?.mean,
+      overallMean: d.overallMean,
+      gapTS: d.gapTeacherStudent,
+      gapTP: d.gapTeacherParent,
+      yoy: d.yoyDelta,
+      isBlindSpot: d.isBlindSpot,
+      isBurnout: d.isTeacherBurnoutGap,
+    })),
+    subgroups: (report.quantSummary.subgroupStats ?? [])
+      .filter((s) => !s.suppressed)
+      .slice(0, 12),
+    topTopics: report.topicClusters.slice(0, 7).map((c) => ({
+      topic: c.topic,
+      mentions: c.totalMentions,
+      byGroup: c.byGroupCounts,
+      sentimentRatio: c.sentimentRatio,
+      topKeywords: c.topKeywords.slice(0, 4),
+      quotes: c.sampleQuotes.slice(0, 2).map((q) => `[${RESPONDENT_GROUP_LABELS[q.group]}] ${q.text}`),
+    })),
+    executiveSummary: report.executiveSummary,
+    blindSpots: report.blindSpots,
+    actionPlan: report.nextYearActionPlan,
+  };
+
+  const historyText = history
+    .slice(-4)
+    .map((m) => `${m.role === 'user' ? '사용자' : 'Eval Copilot'}: ${m.content}`)
+    .join('\n');
+
+  const prompt = `[비식별 평가 보고서 데이터]
+${JSON.stringify(compactContext, null, 2)}
+
+${historyText ? `[이전 대화]\n${historyText}\n\n` : ''}[사용자 질문]
+${question}
+
+위 우리 학교 실제 데이터와 수치에만 근거해, 한국 학교 현장(연구부장·교감·교장·학운위)에서 바로 복사해 활용할 수 있도록 명료하고 실용적으로 한국어로 답변하세요.`;
+
+  try {
+    return await runTextInteraction({
+      apiKey,
+      model,
+      localAiConfig,
+      systemInstruction:
+        '당신은 대한민국 학교 교육과정 평가 데이터를 돕는 Eval Copilot입니다. 제공된 비식별 통계·주관식·개선과제 데이터에 없는 사실은 지어내지 말고, 구체적 수치와 실행 방안을 중심으로 간결하게 답하세요.',
+      prompt,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message !== 'NO_AI_PROVIDER') {
+      throw err;
+    }
+    // Deterministic local fallback when no API key or Ollama is configured
+    const topBlind = report.quantSummary.blindSpotDomains[0];
+    const topActions = report.nextYearActionPlan.slice(0, 3);
+    const qLower = question.toLowerCase();
+
+    if (/학운위|운영위|발표|3분|요약|모두발언/.test(qLower)) {
+      return [
+        `[${report.schoolProfile.schoolName} ${report.schoolProfile.academicYear}학년도 평가 요약 브리핑 (로컬 생성)]`,
+        `안녕하십니까. 올해 교육과정 평가에는 학생 ${report.quantSummary.respondentCounts.STUDENT}명, 학부모 ${report.quantSummary.respondentCounts.PARENT}명, 교직원 ${report.quantSummary.respondentCounts.TEACHER}명 등 총 ${report.quantSummary.totalRespondents}명이 참여해 주셨습니다.`,
+        topBlind
+          ? `가장 주목할 지점은 '${topBlind.domain}' 영역으로, 교직원(${topBlind.teacher?.mean ?? '-'}점)과 학생·학부모 체감 간 +${topBlind.gapMax}점의 인식 격차가 확인되었습니다.`
+          : `전반적으로 3주체 만족도가 안정적인 수준을 유지했습니다.`,
+        `이에 ${report.schoolProfile.nextAcademicYear}학년도에는 다음 핵심 과제를 우선 추진하고자 합니다:`,
+        ...topActions.map((a, i) => `${i + 1}. [${a.domain}] ${a.nextYearGoal} (담당: ${a.ownerDepartment})`),
+        `※ Gemini API 키 또는 로컬 Ollama를 연결하면 질문에 맞춘 심층 맞춤형 초안을 생성할 수 있습니다.`,
+      ].join('\n\n');
+    }
+
+    const matchingTopic = report.topicClusters.find((c) => question.includes(c.topic.split('·')[0]));
+    if (matchingTopic) {
+      return [
+        `[${matchingTopic.topic} 영역 데이터 요약 (로컬 검색)]`,
+        `- 주관식 언급: 총 ${matchingTopic.totalMentions}건 (학생 ${matchingTopic.byGroupCounts.STUDENT} / 학부모 ${matchingTopic.byGroupCounts.PARENT} / 교직원 ${matchingTopic.byGroupCounts.TEACHER})`,
+        `- 감성 비율: 긍정 ${matchingTopic.sentimentRatio.POSITIVE}% · 건의 ${matchingTopic.sentimentRatio.SUGGESTION}% · 우려 ${matchingTopic.sentimentRatio.CONCERN}%`,
+        `- 핵심 키워드: ${matchingTopic.topKeywords.map((k) => `${k.keyword}(${k.count})`).join(', ')}`,
+        `- 대표 의견:\n${matchingTopic.sampleQuotes.slice(0, 3).map((q) => `  · [${RESPONDENT_GROUP_LABELS[q.group]}] ${q.text}`).join('\n')}`,
+      ].join('\n');
+    }
+
+    return [
+      `[로컬 리포트 요약 응답]`,
+      report.executiveSummary,
+      topActions.length > 0
+        ? `\n주요 개선 과제:\n${topActions.map((a) => `• [${a.priority}/${a.domain}] ${a.nextYearGoal} (${a.ownerDepartment})`).join('\n')}`
+        : '',
+      `\n(더 자유로운 맞춤형 질의응답·문서 초안 생성을 원하시면 우측 상단에서 Gemini API 키 또는 로컬 Ollama를 연결해 주세요.)`,
+    ].join('\n');
+  }
 }

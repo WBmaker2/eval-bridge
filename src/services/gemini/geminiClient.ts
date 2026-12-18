@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import type { z } from 'zod';
+import type { LocalAiConfig } from '../../types/evalBridge';
 
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
@@ -272,4 +273,126 @@ export async function testGeminiApiKey(
         : `연결 실패: ${msg}`,
     };
   }
+}
+
+/**
+ * Invokes a local Ollama server (`POST /api/chat` with `format: "json"`) for 100% offline/on-premise AI analysis.
+ */
+export async function runLocalOllamaStructuredInteraction<T>(options: {
+  config: LocalAiConfig;
+  prompt: string;
+  systemInstruction?: string;
+  zodSchema: z.ZodType<T>;
+  signal?: AbortSignal;
+}): Promise<T> {
+  const { config, prompt, systemInstruction, zodSchema, signal } = options;
+  if (signal?.aborted) throw new AbortPipelineError();
+
+  const endpoint = config.endpoint.replace(/\/+$/, '');
+  const res = await fetch(`${endpoint}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body: JSON.stringify({
+      model: config.model,
+      stream: false,
+      format: 'json',
+      messages: [
+        ...(systemInstruction ? [{ role: 'system', content: systemInstruction }] : []),
+        { role: 'user', content: prompt },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`로컬 Ollama 서버 오류 (${res.status}): ${res.statusText}`);
+  }
+  const payload = (await res.json()) as { message?: { content?: string }; response?: string };
+  const rawText = payload.message?.content ?? payload.response ?? '';
+  if (!rawText) {
+    throw new Error('로컬 Ollama 모델이 빈 응답을 반환했습니다.');
+  }
+  const jsonStr = extractJsonText(rawText);
+  return zodSchema.parse(JSON.parse(jsonStr));
+}
+
+export async function testLocalOllamaConnection(
+  config: LocalAiConfig,
+): Promise<{ ok: boolean; latencyMs: number; message: string; models?: string[] }> {
+  const start = Date.now();
+  try {
+    const endpoint = config.endpoint.replace(/\/+$/, '');
+    const res = await fetch(`${endpoint}/api/tags`);
+    const latencyMs = Date.now() - start;
+    if (!res.ok) {
+      return { ok: false, latencyMs, message: `Ollama 연결 실패 (HTTP ${res.status})` };
+    }
+    const data = (await res.json()) as { models?: Array<{ name?: string }> };
+    const names = (data.models ?? []).map((m) => m.name ?? '').filter(Boolean);
+    const hasModel = names.some((n) => n === config.model || n.startsWith(`${config.model}:`));
+    return {
+      ok: true,
+      latencyMs,
+      models: names,
+      message: hasModel
+        ? `로컬 Ollama 연결 완료 · 모델(${config.model}) 확인 (${latencyMs}ms)`
+        : `Ollama 연결 성공 (${latencyMs}ms). 설치된 모델: ${names.slice(0, 5).join(', ') || '없음'}`,
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const msg = err instanceof Error ? err.message : '알 수 없는 오류';
+    return {
+      ok: false,
+      latencyMs,
+      message: `로컬 Ollama 접속 불가 (${msg}). OLLAMA_ORIGINS="*" 로 실행했는지 확인하세요.`,
+    };
+  }
+}
+
+/**
+ * Runs a free-form text query (used by Eval Copilot) against Gemini or Local Ollama.
+ */
+export async function runTextInteraction(params: {
+  apiKey?: string;
+  model?: string;
+  localAiConfig?: LocalAiConfig;
+  systemInstruction: string;
+  prompt: string;
+}): Promise<string> {
+  const { apiKey, model = GEMINI_MODEL, localAiConfig, systemInstruction, prompt } = params;
+
+  if (localAiConfig) {
+    const endpoint = localAiConfig.endpoint.replace(/\/+$/, '');
+    const res = await fetch(`${endpoint}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: localAiConfig.model,
+        stream: false,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: prompt },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`로컬 Ollama 오류 (${res.status})`);
+    }
+    const data = (await res.json()) as { message?: { content?: string } };
+    return data.message?.content?.trim() || '응답을 생성하지 못했습니다.';
+  }
+
+  if (apiKey?.trim()) {
+    const client = createGeminiClient(apiKey);
+    const res = await client.interactions.create({
+      model,
+      input: prompt,
+      system_instruction: systemInstruction,
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+    return res.output_text?.trim() || '응답을 생성하지 못했습니다.';
+  }
+
+  throw new Error('NO_AI_PROVIDER');
 }

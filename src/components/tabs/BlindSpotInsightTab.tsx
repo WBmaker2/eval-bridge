@@ -8,6 +8,7 @@ import {
   Compass,
   Edit3,
   MessageCircleWarning,
+  RefreshCw,
   Scale,
   Sparkles,
   Terminal,
@@ -25,6 +26,9 @@ interface BlindSpotInsightTabProps {
   onUpdateExecutiveSummary?: (next: string) => void;
   onUpdateBlindSpots?: (next: BlindSpotInsight[]) => void;
   onUpdateSwotAnalysis?: (next: SwotAnalysis) => void;
+  onRerunStage3Only?: () => Promise<void>;
+  canRerunAi?: boolean;
+  isRunning?: boolean;
 }
 
 const SEVERITY_BADGE = {
@@ -44,6 +48,9 @@ export function BlindSpotInsightTab({
   onUpdateExecutiveSummary,
   onUpdateBlindSpots,
   onUpdateSwotAnalysis,
+  onRerunStage3Only,
+  canRerunAi = false,
+  isRunning = false,
 }: BlindSpotInsightTabProps) {
   const { executiveSummary, blindSpots, swotAnalysis, codeExecutionNotes } = report;
   const [editMode, setEditMode] = useState(false);
@@ -78,20 +85,33 @@ export function BlindSpotInsightTab({
             <Sparkles className="w-4 h-4" />
             <span>3주체 삼각검증(Triangulation) 종합 요약</span>
           </div>
-          {canEdit && (
-            <button
-              type="button"
-              onClick={() => setEditMode((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
-                editMode
-                  ? 'bg-[#1B365D] text-white border-[#1B365D]'
-                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              {editMode ? <Check className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
-              <span>{editMode ? '편집 완료 (자동 저장됨)' : '요약·진단·SWOT 직접 편집'}</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {onRerunStage3Only && canRerunAi && (
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => void onRerunStage3Only()}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold bg-[#1B365D] text-white hover:bg-[#142947] disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? 'animate-spin' : ''}`} />
+                <span>{isRunning ? '재생성 중...' : '수정 반영 → 차년도 과제 재생성'}</span>
+              </button>
+            )}
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => setEditMode((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                  editMode
+                    ? 'bg-[#1B365D] text-white border-[#1B365D]'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {editMode ? <Check className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
+                <span>{editMode ? '편집 완료 (자동 저장됨)' : '요약·진단·SWOT 직접 편집'}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {editMode && onUpdateExecutiveSummary ? (
