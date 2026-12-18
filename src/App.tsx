@@ -76,6 +76,11 @@ const DASHBOARD_TABS: Array<{
   { id: 'ACTION_PLAN', label: '4. 차년도 과제 · PDCA', shortLabel: '개선안·PDCA', icon: ClipboardCheck },
 ];
 
+const INITIAL_SCHOOL_PROFILE: SchoolProfile = {
+  ...DEMO_SCHOOL_PROFILE,
+  schoolName: '',
+};
+
 export default function App() {
   const [step, setStep] = useState<WorkspaceStep>('IMPORT');
   const [activeTab, setActiveTab] = useState<DashboardTab>('QUANT');
@@ -88,7 +93,7 @@ export default function App() {
   const [aiProvider, setAiProvider] = useState<AiProviderMode>(() => loadAiProviderMode());
   const [localAiConfig, setLocalAiConfig] = useState<LocalAiConfig>(() => loadLocalAiConfig());
 
-  const [schoolProfile, setSchoolProfile] = useState<SchoolProfile>(DEMO_SCHOOL_PROFILE);
+  const [schoolProfile, setSchoolProfile] = useState<SchoolProfile>(INITIAL_SCHOOL_PROFILE);
   const [activeDomains, setActiveDomains] = useState<string[]>([...DEFAULT_EVAL_DOMAINS]);
   const [datasets, setDatasets] = useState<Partial<Record<RespondentGroup, ParsedSurveyDataset | null>>>({});
   const [departmentDocs, setDepartmentDocs] = useState<DepartmentReflectionDoc[]>([]);
@@ -455,7 +460,10 @@ export default function App() {
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 truncate">
-                {schoolProfile.schoolName} ({schoolProfile.schoolLevel}) · {schoolProfile.academicYear} 평가 → {schoolProfile.nextAcademicYear} 개선안
+                {schoolProfile.schoolName.trim()
+                  ? `${schoolProfile.schoolName.trim()} (${schoolProfile.schoolLevel}) · `
+                  : ''}
+                {schoolProfile.academicYear} 평가 → {schoolProfile.nextAcademicYear} 개선안
               </p>
             </div>
           </div>

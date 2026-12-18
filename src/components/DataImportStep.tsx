@@ -328,6 +328,7 @@ export function DataImportStep({
               type="text"
               value={schoolProfile.schoolName}
               onChange={(e) => onChangeSchoolProfile({ ...schoolProfile, schoolName: e.target.value })}
+              placeholder="학교명을 입력하세요"
               className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#1B365D]/25 focus:border-[#1B365D]"
             />
           </div>
