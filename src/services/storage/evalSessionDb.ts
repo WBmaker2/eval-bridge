@@ -75,7 +75,7 @@ interface EvalBridgeDbSchema extends DBSchema {
 const DB_NAME = 'eval-bridge-db';
 const DB_VERSION = 3;
 const API_KEY_STORAGE = 'eval_bridge_gemini_api_key';
-const API_KEY_MODE_STORAGE = 'eval_bridge_api_key_storage_mode';
+const API_KEY_MODE_STORAGE = 'eval_bridge_api_key_storage_mode_v2';
 const MODEL_STORAGE = 'eval_bridge_gemini_model';
 const AI_PROVIDER_STORAGE = 'eval_bridge_ai_provider';
 const LOCAL_AI_CONFIG_STORAGE = 'eval_bridge_local_ai_config';
@@ -120,18 +120,24 @@ async function getDb(): Promise<IDBPDatabase<EvalBridgeDbSchema> | null> {
 export function loadApiKeyStorageMode(): ApiKeyStorageMode {
   try {
     const raw = localStorage.getItem(API_KEY_MODE_STORAGE);
-    return raw === 'SESSION' ? 'SESSION' : 'LOCAL';
+    return raw === 'LOCAL' ? 'LOCAL' : 'SESSION';
   } catch {
-    return 'LOCAL';
+    return 'SESSION';
   }
 }
 
 export function loadStoredApiKey(): string {
   try {
-    // Check sessionStorage first (public PC mode), then localStorage (default persistent mode)
+    // Check sessionStorage first (default), then localStorage (opt-in persistent mode)
     const sessionKey = sessionStorage.getItem(API_KEY_STORAGE);
     if (sessionKey) return sessionKey;
-    return localStorage.getItem(API_KEY_STORAGE) ?? '';
+    const localKey = localStorage.getItem(API_KEY_STORAGE) ?? '';
+    if (localKey && loadApiKeyStorageMode() === 'SESSION') {
+      // 예전 기본값으로 계속 남아 있던 키는 현재 창으로 옮기고 지운다.
+      sessionStorage.setItem(API_KEY_STORAGE, localKey);
+      localStorage.removeItem(API_KEY_STORAGE);
+    }
+    return localKey;
   } catch {
     return '';
   }

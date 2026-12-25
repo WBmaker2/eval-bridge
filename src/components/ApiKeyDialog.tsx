@@ -219,7 +219,7 @@ export function ApiKeyDialog({
                   <span>Zero-PII & 클라이언트 직접 호출 원칙</span>
                 </div>
                 <p className="leading-relaxed">
-                  API 키는 외부 중계 서버 없이 브라우저에서 Google API로만 직접 호출됩니다. 개인 PC는 영구 저장, 교무실 공용 PC는 세션 자동 삭제를 선택하세요.
+                  API 키는 외부 중계 서버 없이 브라우저에서 Google API로만 직접 호출됩니다. 키는 기본으로 창을 닫으면 지워집니다.
                 </p>
               </div>
 
@@ -263,7 +263,7 @@ export function ApiKeyDialog({
                 </div>
               </div>
 
-              {/* Storage Policy Selector: Default localStorage + Public PC sessionStorage option */}
+              {/* Storage Policy Selector: Default sessionStorage + opt-in localStorage */}
               <div className="space-y-1.5">
                 <span className="block text-xs font-semibold text-slate-700">API 키 브라우저 저장 방식</span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -284,9 +284,9 @@ export function ApiKeyDialog({
                     <div>
                       <div className="font-bold text-slate-800 flex items-center gap-1">
                         <HardDrive className="w-3 h-3 text-[#1B365D]" />
-                        로컬 영구 저장 (기본값)
+                        이 브라우저에 계속 저장
                       </div>
-                      <p className="text-[11px] text-slate-500">개인 PC용 · localStorage 보관</p>
+                      <p className="text-[11px] text-slate-500">혼자 쓰는 PC에서만 선택하세요</p>
                     </div>
                   </label>
                   <label
@@ -304,8 +304,8 @@ export function ApiKeyDialog({
                       className="mt-0.5 accent-amber-600"
                     />
                     <div>
-                      <div className="font-bold text-amber-900">공용 PC 자동 삭제</div>
-                      <p className="text-[11px] text-amber-800/80">탭·브라우저 닫으면 즉시 삭제</p>
+                      <div className="font-bold text-amber-900">창 닫으면 자동 삭제 (기본)</div>
+                      <p className="text-[11px] text-amber-800/80">공용 PC에서도 안전</p>
                     </div>
                   </label>
                 </div>
