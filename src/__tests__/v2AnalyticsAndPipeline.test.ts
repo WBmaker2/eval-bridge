@@ -289,7 +289,7 @@ describe('EvalBridge v2.0 & v3.0 full suite', () => {
     expect(csvDs.rows[0].segments?.['학년']).toBe('1학년');
   });
 
-  it('defaults API key storage to sessionStorage and supports opting in to localStorage', () => {
+  it('defaults API key storage to localStorage and supports switching to sessionStorage for public PCs', () => {
     const createMemStorage = () => {
       const store = new Map<string, string>();
       return {
@@ -303,14 +303,14 @@ describe('EvalBridge v2.0 & v3.0 full suite', () => {
     Object.defineProperty(globalThis, 'localStorage', { value: mockLocal, configurable: true });
     Object.defineProperty(globalThis, 'sessionStorage', { value: mockSession, configurable: true });
 
-    // Default mode is SESSION
-    expect(loadApiKeyStorageMode()).toBe('SESSION');
+    // Default mode is LOCAL
+    expect(loadApiKeyStorageMode()).toBe('LOCAL');
     saveStoredApiKey('AIza-local-key', 'LOCAL');
     expect(loadStoredApiKey()).toBe('AIza-local-key');
     expect(mockLocal.getItem('eval_bridge_gemini_api_key')).toBe('AIza-local-key');
     expect(mockSession.getItem('eval_bridge_gemini_api_key')).toBeNull();
 
-    // Switching back to SESSION moves key to sessionStorage and wipes localStorage
+    // Switching to SESSION (Public PC) moves key to sessionStorage and wipes localStorage
     saveStoredApiKey('AIza-session-key', 'SESSION');
     expect(loadApiKeyStorageMode()).toBe('SESSION');
     expect(loadStoredApiKey()).toBe('AIza-session-key');

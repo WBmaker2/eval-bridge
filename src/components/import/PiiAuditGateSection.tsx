@@ -364,7 +364,7 @@ export function PiiAuditGateSection({
                 className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold hover:underline cursor-pointer"
               >
                 <ShieldCheck className="w-4 h-4" />
-                Gemini API 연결됨 ({modelId} · {storageMode === 'SESSION' ? '창 닫으면 삭제' : '로컬 저장'})
+                Gemini API 연결됨 ({modelId} · {storageMode === 'SESSION' ? '공용PC 세션' : '로컬 저장'})
               </button>
             ) : (
               <button
