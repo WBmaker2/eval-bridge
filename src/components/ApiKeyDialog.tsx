@@ -3,7 +3,6 @@ import {
   CheckCircle2,
   Cpu,
   ExternalLink,
-  HardDrive,
   KeyRound,
   Loader2,
   ShieldCheck,
@@ -219,7 +218,7 @@ export function ApiKeyDialog({
                   <span>Zero-PII & 클라이언트 직접 호출 원칙</span>
                 </div>
                 <p className="leading-relaxed">
-                  API 키는 외부 중계 서버 없이 브라우저에서 Google API로만 직접 호출됩니다. 개인 PC는 영구 저장, 교무실 공용 PC는 세션 자동 삭제를 선택하세요.
+                  API 키는 외부 중계 서버 없이 브라우저에서 Google API로만 직접 호출됩니다. 교무실 공용 PC에서는 아래 공용 PC를 체크하세요.
                 </p>
               </div>
 
@@ -263,53 +262,20 @@ export function ApiKeyDialog({
                 </div>
               </div>
 
-              {/* Storage Policy Selector: Default localStorage + Public PC sessionStorage option */}
-              <div className="space-y-1.5">
-                <span className="block text-xs font-semibold text-slate-700">API 키 브라우저 저장 방식</span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label
-                    className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs cursor-pointer transition-colors ${
-                      draftStorageMode === 'LOCAL'
-                        ? 'border-[#1B365D] bg-[#1B365D]/[0.04]'
-                        : 'border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="api-storage-mode"
-                      checked={draftStorageMode === 'LOCAL'}
-                      onChange={() => setDraftStorageMode('LOCAL')}
-                      className="mt-0.5 accent-[#1B365D]"
-                    />
-                    <div>
-                      <div className="font-bold text-slate-800 flex items-center gap-1">
-                        <HardDrive className="w-3 h-3 text-[#1B365D]" />
-                        로컬 영구 저장 (기본값)
-                      </div>
-                      <p className="text-[11px] text-slate-500">개인 PC용 · localStorage 보관</p>
-                    </div>
-                  </label>
-                  <label
-                    className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs cursor-pointer transition-colors ${
-                      draftStorageMode === 'SESSION'
-                        ? 'border-amber-600 bg-amber-50/70'
-                        : 'border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="api-storage-mode"
-                      checked={draftStorageMode === 'SESSION'}
-                      onChange={() => setDraftStorageMode('SESSION')}
-                      className="mt-0.5 accent-amber-600"
-                    />
-                    <div>
-                      <div className="font-bold text-amber-900">공용 PC 자동 삭제</div>
-                      <p className="text-[11px] text-amber-800/80">탭·브라우저 닫으면 즉시 삭제</p>
-                    </div>
-                  </label>
-                </div>
-              </div>
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 p-3">
+                <input
+                  type="checkbox"
+                  checked={draftStorageMode === 'SESSION'}
+                  onChange={(e) => setDraftStorageMode(e.target.checked ? 'SESSION' : 'LOCAL')}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-[#1B365D]"
+                />
+                <span className="text-xs">
+                  <strong className="text-slate-800">공용 PC (창을 닫으면 API 키 자동 삭제)</strong>
+                  <span className="mt-0.5 block text-[11px] text-slate-500">
+                    체크하지 않으면 이 브라우저에 키를 계속 기억합니다.
+                  </span>
+                </span>
+              </label>
 
               <div>
                 <label htmlFor="gemini-model-select" className="block text-sm font-semibold text-slate-800 mb-1.5">
